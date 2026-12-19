@@ -95,7 +95,7 @@
   <div class="main">
     <aside class="side">
       <section class="card video-card">
-        <div class="video-box"><video id="media" preload="auto" playsinline></video><canvas id="kbd" hidden></canvas></div>
+        <div class="video-box"><video id="media" preload="auto" playsinline></video><audio id="shiftAudio" preload="auto" hidden></audio><canvas id="kbd" hidden></canvas></div>
       </section>
 
       <section class="card settings">
@@ -107,12 +107,21 @@
           <label class="check"><input type="checkbox" id="follow"> 연주자의 템포 변화 따라가기</label>
         </div>
         <div class="field">
+          <label class="check"><input type="checkbox" id="engrave"> Verovio 악보 · PDF</label>
+          <div id="barInfo" class="hint"></div>
+          <button type="button" class="btn" id="markBar">선택한 음을 마디 시작으로</button>
+          <button type="button" class="btn" id="autoBar">자동</button>
           <div class="field-head"><span class="lbl">첫 박 위치</span><span class="mono" id="offsetVal"></span></div>
           <p class="hint">피아노롤 맨 위의 빨간 깃발을 끌어 곡이 시작하는 박에 맞추세요</p>
         </div>
         <div class="field two">
           <div><label for="ts">박자</label><select id="ts"><option>4/4</option><option>3/4</option><option>2/4</option><option>6/8</option></select></div>
-          <div><label for="key">조표</label><select id="key"></select></div>
+          <div><label for="key">원래 조</label><select id="key"></select></div>
+        </div>
+        <div class="field">
+          <label for="toKey">바꿀 조 (조옮김)</label>
+          <select id="toKey"></select>
+          <p class="hint">고르면 인식 결과·악보·코드·원본 소리가 모두 그 조로 옮겨집니다. '원래 조'는 자동 판정이 틀렸을 때 바로잡는 칸입니다</p>
         </div>
         <div class="field">
           <label for="grid">가장 짧은 음표</label>
@@ -124,6 +133,8 @@
           <select id="fill"><option value="3">16분음표 이하</option><option value="6">8분음표 이하</option><option value="12">한 박 이하</option></select>
           <label class="check"><input type="checkbox" id="graces"> 꾸밈음 찾아 작은 음표로 쓰기</label>
           <label class="check" title="화음을 아래에서 위로 빠르게 차례로 친 곳을 한 화음으로 묶고 물결선을 붙입니다"><input type="checkbox" id="arpeggio"> 긁어 친 화음은 아르페지오(물결선)로</label>
+          <label class="check" title="반복 리듬을 정리하고 악보를 촘촘하게 배치합니다. 재생은 실제 타건 시각을 따릅니다."><input type="checkbox" id="readable"> 연주용 악보 · 원래 타이밍 재생</label>
+          <label class="check" title="4/4박자에서 반복되는 재즈 반주를 감지하면 당김음, 꾸밈 리듬과 짧은 음의 길이를 읽기 쉽게 정리합니다. 실제 타건 시각은 유지합니다."><input type="checkbox" id="jazzReading"> 재즈 리듬 정리</label>
           <label class="check"><input type="checkbox" id="chords"> 코드(화음 이름) 표시</label>
           <label class="check"><input type="checkbox" id="voices"> 멜로디와 반주를 두 성부로 나눠 쓰기</label>
         </div>
@@ -212,6 +223,8 @@
 
 <script src="vendor/vexflow.js"></script>
 <script src="hands.js"></script>
+<script src="vendor/verovio.js"></script>
+<script src="engrave.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

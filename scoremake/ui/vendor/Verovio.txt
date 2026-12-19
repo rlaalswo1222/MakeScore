@@ -1,0 +1,1 @@
+Verovio 6.4.1, LGPL-3.0-only. Unmodified npm verovio@6.4.1 dist/verovio-toolkit-wasm.js. Source: https://github.com/rism-digital/verovio/tree/version-6.4.1 . Replace vendor/verovio.js to use a compatible build. See COPYING and COPYING.LESSER.

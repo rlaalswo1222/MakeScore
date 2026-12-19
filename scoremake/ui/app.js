@@ -16,8 +16,9 @@ function devApi(){
   return {
     recent: async () => [], choose_file: async () => null, transcribe: async () => false,
     open: async () => ({path:'demo', name:params.get('name')||'demo.wav', media:params.get('media')||'', isVideo:false,
-      result: await (await fetch(params.get('demo'))).json(), edits:null}),
-    save_edits: async () => true, forget_edits: async () => true, make_proxy: async () => ({error:'dev'}),
+      ...await (async () => { const j = await (await fetch(params.get('demo'))).json();   // 저장된 작업 파일(result+edits)도 열 수 있다
+        return j.result ? {result:j.result, edits:j.edits||null} : {result:j, edits:null}; })()}),
+    save_edits: async () => true, forget_edits: async () => true, make_proxy: async () => ({error:'dev'}), pitch_shift: async () => ({error:'dev'}),
     save_musicxml: async x => { window.__xml = x; return null; }, save_pdf: async p => { window.__pdf = p; return null; }, reveal: async () => {},
     yt_info: async () => ({id:'jNQXAC9IVRw', title:'Me at the zoo', duration:19, uploader:'jawed', url:'https://www.youtube.com/watch?v=jNQXAC9IVRw'}),
     yt_download: async () => false, yt_cancel: async () => true, get_pref: async () => null, set_pref: async () => true,
@@ -25,8 +26,8 @@ function devApi(){
 }
 
 /* ---------- 상태 ---------- */
-const SETTINGS = ['bpm','autoBpm','offset','follow','ts','key','grid','triplet','noteLen','fill','graces','arpeggio','voices','chords','chordFix','handMode','minVel','minConf','split','zoom'];
-const DEFAULTS = {key:'auto', ts:'4/4', grid:3, triplet:true, noteLen:'key', fill:6, graces:true, arpeggio:true, voices:true, chords:true, chordFix:[], handMode:'auto', minVel:12, minConf:0.6, split:60, follow:true};
+const SETTINGS = ['jazzReading','engrave','barAnchor','readable','bpm','autoBpm','offset','follow','ts','key','grid','triplet','noteLen','fill','graces','arpeggio','voices','chords','chordFix','shift','handMode','minVel','minConf','split','zoom'];
+const DEFAULTS = {jazzReading:true,engrave:true,barAnchor:null,readable:true, key:'auto', ts:'4/4', grid:3, triplet:true, noteLen:'key', fill:6, graces:true, arpeggio:true, voices:true, chords:true, chordFix:[], shift:0, handMode:'auto', minVel:12, minConf:0.6, split:60, follow:true};
 const S = {path:null, name:'', isVideo:true, duration:0, notes:[], pedals:[], result:null,
   bpm:100, autoBpm:100, offset:0, zoom:72, ...DEFAULTS,
   sel:null, source:'raw'};
@@ -45,8 +46,8 @@ const vfKey = (p,flats) => (flats?VFL:VSH)[p%12] + '/' + (Math.floor(p/12)-1);
 const MAJ=[6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88], MIN=[6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17];
 function corr(a,b){ const ma=a.reduce((s,x)=>s+x,0)/12, mb=b.reduce((s,x)=>s+x,0)/12; let n=0,da=0,db=0;
   for(let i=0;i<12;i++){ n+=(a[i]-ma)*(b[i]-mb); da+=(a[i]-ma)**2; db+=(b[i]-mb)**2; } return n/(Math.sqrt(da*db)||1); }
-function detectKey(){
-  const h = new Array(12).fill(0); S.notes.filter(visible).forEach(n => h[n.p%12] += n.d);
+function detectKey(off=0){   // off: 음높이에 더해 판정 (조옮김한 곡을 원래 높이로 되돌려 볼 때 -S.shift)
+  const h = new Array(12).fill(0); S.notes.filter(visible).forEach(n => h[(n.p+off+120)%12] += n.d);
   let best = {r:-2, pc:0, minor:false};
   for (let pc=0; pc<12; pc++){
     const hv = Array.from({length:12}, (_,i) => h[(i+pc)%12]);
@@ -55,8 +56,12 @@ function detectKey(){
     if (rm>best.r) best={r:rm,pc,minor:true};
   }
   const key = KEYS.find(k => k.pc === (best.minor ? (best.pc+3)%12 : best.pc));
-  return {key, name:(key.flats?FL:SH)[best.pc] + (best.minor?'단조':'장조')};
+  return {key, pc:best.pc, minor:best.minor, name:(key.flats?FL:SH)[best.pc] + (best.minor?'단조':'장조')};
 }
+/* 조옮김: S.shift = 원래 높이에서 몇 반음 옮겼는지 (-6~+5). 음(S.notes)·기준선·고친 코드는 옮긴 높이로 저장하고,
+ * 원본 소리는 같은 만큼 옮긴 소리 파일을 만들어 영상 소리 대신 들려준다 */
+const nearShift = d => { d = ((d % 12) + 12) % 12; return d > 5 ? d - 12 : d; };
+const keyOfPc = pc => KEYS.find(k => k.pc === ((pc % 12) + 12) % 12);
 
 const visible = n => n.v >= S.minVel;
 let AUTOHAND = new Map();                          // 자동 양손 판정 결과 (음 id → 'L'|'R')
@@ -181,6 +186,10 @@ function findRolls(vis){
       if (j < cl.length && ok(last, cl[j])) continue;                       // 같은 방향으로 더 이어지는 음형
       const members = g.flatMap(c => c.ns);
       if (new Set(members.map(n => n.p)).size < 3) continue;
+      if (members.length===3 && members.some(a=>members.some(b=>b.t-a.t>.025 &&
+          handOf(a)===handOf(b) && Math.abs(a.p-b.p)<=2 && a.d<.18))) continue;
+      // 양손이 조금 어긋났을 뿐, 어느 손도 펼쳐 치지 않은 경우
+      if (['L','R'].every(h=>g.filter(c=>c.ns.some(n=>handOf(n)===h)).length<2)) continue;
       if (!g.slice(0, -1).every(c => c.ns.every(n => n.t + n.d >= last.t + 0.02))) continue;   // 앞 음을 누른 채
       const at = g.reduce((b, c) => qErr(c.t) < qErr(b.t) - 0.5 ? c : b, g[0]).t;   // 박자 칸에 가장 잘 맞는 음의 시각에 둔다
       members.forEach(n => out.set(n.id, {t:at, dir, mark: dir > 0 && span >= ROLL_MARK}));
@@ -192,36 +201,108 @@ function findRolls(vis){
 
 /* 꾸밈음: 아주 짧은 음이 같은 손의 더 긴 음 바로 앞에 가까운 음높이로 붙어 있으면 꾸밈음으로 본다.
  * 짧은 음이 2~3개 이어진 뒤 주음이 오면 꾸밈음 묶음으로 본다. */
-const GRACE_DUR = 0.13, GRACE_GAP = 0.15, GRACE_STEP = 4;
+// 한 손의 타건 묶음끼리 비교한다. 같은 화음의 다른 음이 사이에 있어도 해결음을 찾는다.
 function findGraces(vis){
-  const main = new Map(), ids = new Set();
-  if (!S.graces) return {main, ids};
+  const main=new Map(), ids=new Set(), anchors=new Map();
+  if (!S.graces) return {main,ids,anchors};
   for (const h of ['R','L']){
-    const ns = vis.filter(n => handOf(n)===h && !ROLLS.has(n.id)).sort((a,b) => a.t-b.t || a.p-b.p);   // 긁은 화음의 음은 꾸밈음이 아니다
-    for (let i=0; i<ns.length; i++){
-      const g = ns[i];
-      if (g.d > GRACE_DUR || g.noGrace || ids.has(g.id)) continue;
-      // 빠른 런의 중간 음은 꾸밈음이 아니다 (바로 앞에도 짧은 음이 가까운 음높이로 붙어 있다)
-      let k = i-1; while (k>=0 && ns[k].t > g.t-0.025) k--;
-      const pv = ns[k];
-      if (pv && g.t-pv.t <= GRACE_GAP && Math.abs(g.p-pv.p) <= GRACE_STEP && pv.d <= GRACE_DUR*1.5) continue;
-      const beat = timeAt(beatPos(g.t)+1) - timeAt(beatPos(g.t));
-      const maxGap = Math.min(GRACE_GAP, beat*0.2);   // 16분음표보다 확실히 빠른 것만
-      const chain = [g]; let cur = g, found = null;
-      for (let j=i+1; j<ns.length && chain.length<=3; j++){
-        const m = ns[j], gap = m.t-cur.t;
-        if (gap < 0.025) continue;                     // 같이 친 화음
-        if (gap > maxGap || Math.abs(m.p-cur.p) > GRACE_STEP) break;
-        if (m.d >= Math.max(0.15, 2*g.d)){ found = m; break; }
-        if (m.d > GRACE_DUR || m.noGrace) break;
-        chain.push(m); cur = m;
+    const events=[];
+    for (const n of vis.filter(n=>handOf(n)===h && !ROLLS.has(n.id)).sort((a,b)=>a.t-b.t || a.p-b.p)){
+      const last=events[events.length-1];
+      if (last && n.t-last.t<.038 && !last.notes.some(x=>Math.abs(x.p-n.p)<=2 && n.t-x.t>=.025)) last.notes.push(n);
+      else events.push({t:n.t,notes:[n]});
+    }
+    for (let i=0;i+1<events.length;i++){
+      if(S.readable){
+        const a=events[i],b=events[i+1], beat=timeAt(beatPos(a.t)+1)-a.t;
+        const gap=(b.t-a.t)/beat;
+        // A crushed octave has to resolve as a unit, including its quieter key.
+        if(a.notes.length===2 && b.notes.length===2 &&
+           Math.abs(a.notes[0].p-a.notes[1].p)===12 && gap>.08 && gap<.31 &&
+           a.notes.every(g=>!g.noGrace && !main.has(g.id) && g.d<beat*.30 &&
+             b.notes.some(n=>n.p===g.p+1 && !main.has(n.id))) &&
+           (!events[i+2] || events[i+2].t-b.t>beat*.4)){
+          for(const g of a.notes){
+            const m=b.notes.find(n=>n.p===g.p+1);
+            ids.add(g.id);main.set(m.id,[g]);
+          }
+          continue;
+        }
       }
-      if (!found || g.noGrace) continue;
-      chain.forEach(x => ids.add(x.id));
-      main.set(found.id, chain);
+      const start=events[i], beat=timeAt(beatPos(start.t)+1)-start.t;
+      const limit=Math.min(.15,beat*.29);
+      for (const g of start.notes){
+        if (g.noGrace || ids.has(g.id) || main.has(g.id) || (g.d>Math.min(.18,beat*.38) && !(S.readable && (start.notes.length>1 && g.d<beat*.9 || start.notes.length===1 && g.d<beat*.5)))) continue;
+        const chain=[g];
+        let cur=g;
+        for (let j=i+1;j<events.length && j<=i+3;j++){
+          const e=events[j], gap=e.t-events[j-1].t;
+          if (gap>limit+.012) break;
+          const m=e.notes.filter(n=>!ids.has(n.id) && !main.has(n.id))
+            .sort((a,b)=>Math.abs(a.p-cur.p)-Math.abs(b.p-cur.p))[0];
+          if (!m) break;
+          const step=Math.abs(m.p-cur.p);
+          if (!step || step>4 || m.t-cur.t<.024 || m.t-cur.t>limit) break;
+          const next=events[j+1], prev=events[i-1];
+          const before=prev ? start.t-prev.t : Infinity, after=next ? next.t-e.t : Infinity;
+          const tight=gap<Math.min(.096,beat*.195);
+          const crush=start.notes.length>1 && step===1 && (!S.readable || start.notes.every(n=>Math.abs(n.p-g.p)>=9 || n===g) || g.d>=gap*.65) && (g.d<=gap+.06 || (m.d<g.d*.65 && gap<beat*.24)) &&
+            !start.notes.some(n=>n.p===m.p);
+          const stableBass=h==='L' && g.p<S.split-5 && e.notes.length>1;
+          if (stableBass) break;
+          const quick=step<=2 && m.t-cur.t<.096 && tight && m.d>=.075 && after>gap*1.35;
+          const lead=g.d<=Math.min(.115,beat*.225) && m.d>=Math.max(.14,g.d*1.65);
+          // 등간격 런과 옥타브 교대는 작은 음표로 축약하지 않는다.
+          const prior=events[i-2];
+          const onPulse=prior && Math.abs(prev.t-prior.t-before)<.025 &&
+            Math.abs(before-gap)<.025 && prev.notes.some(n=>Math.abs(n.p-g.p)<=4);
+          const regular=chain.length===1 && ((before<gap*1.35 && after<gap*1.35) || onPulse);
+          // 세 음 이상 등간격으로 계속되는 스케일은 꾸밈음 사슬이 아니다.
+          if (chain.length>1 && before<gap*1.35 && after<gap*1.35) break;
+          const turn=next && after<Math.min(.105,beat*.21) &&
+            next.notes.some(n=>Math.abs(n.p-m.p)<=2 && n.p!==m.p);
+          const phase=beatPos(g.t);
+          const target=beatPos(m.t);
+          const crossing=Math.floor((phase+.04)/BPMEAS[S.ts])!==Math.floor((target+.04)/BPMEAS[S.ts]);
+          // Retain metrical approaches into a new bar and distinct inner voices.
+          if(S.readable && chain.length===1 && step===1 && start.notes.length>=2 &&
+            gap<beat*.28 && (crossing || (g.d>m.d*1.6 && g.d>beat*.38)) && !start.notes.some(n=>n.p===m.p)){
+            main.set(m.id,chain);ids.add(g.id);
+            if(!crossing) anchors.set(m.id,start.t);
+            break;
+          }
+          if(S.readable && chain.length===1 && step===1 && start.notes.length===1 &&
+             g.p>m.p && gap<beat*.16 && before>beat*.45 && after>beat*.5 &&
+             g.d<beat*.5 && m.d<beat*.15 && !m.noGrace){
+            main.set(m.id,chain);ids.add(g.id);break;
+          }
+          if(g.d>Math.min(.18,beat*.38))break;
+          if(S.readable && chain.length===1 && gap>beat*.17 && start.notes.length>1 &&
+             before<beat*.32 && after<beat*.33 && step===1)break;
+          if(S.readable && chain.length===1 && gap>beat*.17 &&
+             ((step>1 && start.notes.length>1) || crossing || (step>1 && (before<beat*.2 || (g.d>beat*.12 && !(step===2 && m.d>beat*.55 && before>beat*.28)))) || (crush && gap>beat*.265 && g.d>=.14))) break;
+          // Keep chromatic motion inside an even scalar run full-sized.
+          if(S.readable && chain.length===1 && regular && !crush && prior &&
+             Math.abs(prev.t-prior.t-gap)<beat*.07 && before<beat*.32 && after<beat*.32 &&
+             Math.abs(prev.notes[0].p-g.p)<=3)break;
+          const slide=S.readable && [1,3,8,10].includes((g.p-S.shift+120)%12) && m.p===g.p+1 && chain.length===1 && step===1 && start.notes.length===1 &&
+            gap<beat*.31 && g.d<=beat*.27 && (before>beat*.33 || Math.abs(phase-Math.round(phase))<.04 || after<beat*.29) && m.d>.085 && (before>gap*1.22 || g.d<gap*.55) &&
+            (after>gap*1.22 || g.d<gap*.65);
+          if ((!regular || crush || (slide && after<beat*.31 && before<beat*.23)) && !turn && (crush || slide || quick || lead || (chain.length>1 && tight && m.d>=.11 && after>gap*1.4))){
+            main.set(m.id,chain);
+            for (const n of chain) ids.add(n.id);
+            // 화음 안에서 미끄러진 음은 나머지 화음과 한자리에 기보한다.
+            if (start.notes.some(n=>n!==g && (n.d>e.t-start.t+.015 || (S.readable && n.d>gap*.75 && after<beat*.23 && n.p>m.p)) && !ids.has(n.id)) && !(S.readable && chain.length===1 && g.p<m.p && start.notes.length===2 && Math.abs(start.notes[0].p-start.notes[1].p)===6 && gap<beat*.25 && gap>beat*.18))
+              anchors.set(m.id,start.t);
+            break;
+          }
+          if (m.noGrace || m.d>.165 || !tight || step>2 || !turn) break;
+          chain.push(m); cur=m;
+        }
+      }
     }
   }
-  return {main, ids};
+  return {main,ids,anchors};
 }
 
 /* ---------- 코드(화음 이름): 박마다 울리는 음을 화음 틀에 맞추고, 동적계획법으로 너무 자주 바뀌지 않게 ---------- */
@@ -252,7 +333,7 @@ for (let r=0; r<12; r++) for (const [kind, core, tens, cx] of CHORDS){
   for (const [iv, ro] of core) role[(iv+r)%12] = ro;
   CHORD_CANDS.push({root:r, kind, role, pcs:core.map(([iv]) => (iv+r)%12), cx});
 }
-const CHORD_CHANGE = {bar:0.15, half:0.3, beat:0.5};     // 코드를 바꾸는 부담: 마디 처음 < 마디 가운데 < 그 밖의 박
+const CHORD_CHANGE = {bar:.32, half:.55, beat:1.08};     // 코드를 바꾸는 부담: 마디 처음 < 마디 가운데 < 그 밖의 박
 // 코드 근음 철자는 조표에 맞춘다 (C장조에서 B♭7·F♯m7♭5, A장조에서 C♯m·G♯7)
 function chordSpell(key){
   const n = key.flats ? (key.pc*5)%12 : (key.pc*7)%12, N = [...FL];   // n: 조표의 ♭ 또는 ♯ 개수
@@ -304,7 +385,15 @@ function chordFit(seg, c, inKey){
   let bass = seg.low < Infinity ? c.role[seg.low%12] : null;
   if (bass==='t' && c.kind.includes('sus')) bass = 'x';   // sus 코드의 4음이 베이스면 G7sus4/C처럼 어색한 이름이 된다
   const bs = bass===null ? 0 : CHORD_BASS[bass] ?? 0.05;
-  return core + CHORD_TENSION*tens - CHORD_OUT*out - miss - c.cx + inKey + bs;
+  // 각 박 시작에 실제로 함께 친 화음과 전위 베이스를 우선한다.
+  const attack = seg.attack;
+  let attackFit=0;
+  if (attack && attack.size>=3){
+    const exact=c.pcs.length===attack.size && c.pcs.every(p=>attack.has(p));
+    if (exact) attackFit=.68 + (seg.attackBass===c.root ? .34 : 0);
+    else if (!attack.has(c.root) && !attack.has((c.root+7)%12)) attackFit=-.18;
+  }
+  return attackFit + core + CHORD_TENSION*tens - CHORD_OUT*out - miss - c.cx + inKey + bs;
 }
 let CHORD_SEGS = null;   // 마지막 판정의 박별 음 무게와 조 (코드 고치기 창에서 후보를 고를 때 쓴다)
 function detectChords(vis, key){
@@ -314,16 +403,28 @@ function detectChords(vis, key){
   for (const n of vis){
     if (GRACE.ids.has(n.id)) continue;
     const b0 = beatPos(n.t), bk = beatPos(n.t+n.d), b1 = Math.max(bk, beatPos(pedalEnd(n)));
-    const reg = n.p < 55 ? 1.5 : n.p >= 72 ? 0.7 : 1;
+    const reg = handOf(n)==='L' ? (n.p<55?1.75:1.35) : n.p>=72?.55:.9;
     for (let b = Math.max(0, Math.floor(b0)); b < Math.min(nBeats, Math.ceil(bk)); b++) segs[b].keys.push([b0, bk, n.p]);
     for (let b = Math.max(0, Math.floor(b0)); b < Math.min(nBeats, Math.ceil(b1)); b++){
       const ov = Math.min(b+1, b1) - Math.max(b, b0); if (ov <= 0.05) continue;
       const held = Math.max(0, Math.min(b+1, bk) - Math.max(b, b0));
-      const wt = (held + (ov-held)*0.5) * (0.5 + n.v/127) * reg;
+      const passing = b0>b+.45 && bk-b0<.4;
+      const pulse = b0>=b-.09 && b0<b+.16 && handOf(n)==='L';
+      const wt = (Math.max(held,pulse?.28:0) + (ov-held)*.2) * (.5 + n.v/127) * reg * (passing ? .48 : 1);
       segs[b].w[n.p%12] += wt; segs[b].tot += wt;
       if (ov >= 0.25) segs[b].low = Math.min(segs[b].low, n.p);
       segs[b].byP = segs[b].byP || new Map(); segs[b].byP.set(n.p, (segs[b].byP.get(n.p)||0) + wt);
     }
+  }
+  // 짧게 끊은 재즈 화음도 유지하고, 박 끝의 경과 저음은 다음 박으로 분리한다.
+  for (const [i,seg] of segs.entries()){
+    const a=seg.keys.filter(([t])=>t>=i-.095 && t<i+.13);
+    if (!a.length) continue;
+    const t=Math.min(...a.map(x=>x[0]));
+    const ps=a.filter(x=>x[0]-t<.095).map(x=>x[2]);
+    seg.attack=new Set(ps.map(p=>p%12));
+    seg.attackBass=Math.min(...ps)%12;
+    if (seg.attack.size>=3) seg.struck=Math.min(...ps);
   }
   // 베이스: 박 안에서 친 낮은 음은 짧게 끊어 쳐도(엇박의 짧은 베이스) 베이스로 본다
   const lows = vis.filter(n => n.p < BASS_MAX && !GRACE.ids.has(n.id)).map(n => [n.p, beatPos(n.t)]).sort((a,b) => a[1]-b[1]);
@@ -331,7 +432,7 @@ function detectChords(vis, key){
   segs.forEach((seg, b) => {
     let struck = Infinity;
     for (; li < lows.length && lows[li][1] < b+1; li++){ if (lows[li][1] >= b-0.1) struck = Math.min(struck, lows[li][0]); lastBass = lows[li]; }
-    seg.low = Math.min(seg.low, struck);
+    seg.low = seg.struck ?? Math.min(seg.low, struck);
     if (seg.low >= BASS_MAX && lastBass && lastBass[1] >= b - BASS_KEEP) seg.low = Math.min(seg.low, lastBass[0]);
   });
   // 건반을 실제로 동시에 누른 음이 없는 박은 멜로디뿐이라 코드를 정하지 않는다 (페달로 겹친 멜로디는 화음이 아니다).
@@ -365,8 +466,15 @@ function detectChords(vis, key){
     let bestPrev = 0, bi = 0;
     if (k){ for (let c=0; c<C; c++) if (dp[k-1][c] > dp[k-1][bi]) bi = c; bestPrev = dp[k-1][bi]; }
     for (let c=0; c<C; c++){
-      const stay = k ? dp[k-1][c] : 0, change = k ? bestPrev - (segs[k].tot ? cost : 0) : 0;
-      if (stay >= change){ cur[c] = stay; bk[c] = c; } else { cur[c] = change; bk[c] = bi; }
+      const stay = k ? dp[k-1][c] : 0;
+      let change = k ? bestPrev - (segs[k].tot ? cost : .45) : 0;
+      const next=CHORD_CANDS[c];
+      let from=bi;
+      if(k && segs[k].tot && (next.kind==='7'||next.kind===''||next.kind==='M7'||next.kind==='m')){
+        const prior=CHORD_CANDS.findIndex(x=>x.root===(next.root+7)%12 && x.kind===(next.kind==='7'?'m7':'7'));
+        if(prior>=0 && dp[k-1][prior]-cost+.18>change){change=dp[k-1][prior]-cost+.18; from=prior;}
+      }
+      if (stay >= change){ cur[c] = stay; bk[c] = c; } else { cur[c] = change; bk[c] = from; }
       cur[c] += fk && fk.ci >= 0 ? (c===fk.ci ? 0 : -100) : chordFit(segs[k], CHORD_CANDS[c], inKey[c]);
     }
     dp.push(cur); back.push(bk);
@@ -377,17 +485,24 @@ function detectChords(vis, key){
   // 마디마다 첫머리(소리가 처음 나는 박)에, 그리고 마디 중간에 바뀌면 그 박에 쓴다. 베이스가 근음이 아닌 화음음이면 C/E처럼
   const out = []; let last = -1;
   for (let k=0; k<nBeats; k++){
-    if (k%bm===0) last = -1;
+    if (k%bm===0 && (!S.readable || k%(4*bm)===0)) last = -1;
     const fk = fix.get(k);
     if (fk){
       if (!fk.none) out.push({tick:k*TPB, root:fk.root ?? null, kind:fk.kind || '', bass:fk.bass ?? null, label:fk.label, fix:true});
       last = path[k]; continue;
     }
     if (!segs[k].tot || path[k]===last) continue;
+    const old=CHORD_CANDS[last],now=CHORD_CANDS[path[k]];
+    if(S.readable && old && k%bm && old.root===now.root &&
+       [['','M7','6'],['m','m7','m6']].some(g=>g.includes(old.kind)&&g.includes(now.kind))) continue;
     // 베이스는 그 박에서 충분히 크게 울린 가장 낮은 음 (무게의 1할 이상)
     const strong = [...(segs[k].byP || new Map())].filter(([,w]) => w >= segs[k].tot*0.1).map(([p]) => p);
-    const cd = CHORD_CANDS[path[k]], low = strong.length ? Math.min(...strong)%12 : null;
-    const slash = low!==null && cd.pcs.includes(low) && !(cd.kind.includes('sus') && cd.role[low]==='t');
+    const cd = CHORD_CANDS[path[k]];
+    const low = segs[k].struck!=null && segs[k].struck<BASS_MAX ? segs[k].attackBass :
+      strong.length && Math.min(...strong)<BASS_MAX ? Math.min(...strong)%12 : null;
+    const sustained=segs[k].keys.some(([t,e,p])=>p<BASS_MAX && p%12===low && e-t>=.7) ||
+      (segs[k+1]?.low%12===low && path[k+1]===path[k]);
+    const slash = sustained && low!==null && cd.pcs.includes(low) && !(cd.kind.includes('sus') && cd.role[low]==='t');
     out.push({tick:k*TPB, root:cd.root, kind:cd.kind, bass: slash ? low : null});
     last = path[k];
   }
@@ -402,13 +517,276 @@ function chordChoices(k, n=8){
     .map(({c}) => chordName({root:c.root, kind:c.kind, bass: low!==null && c.pcs.includes(low) && low!==c.root ? low : null}, key));
 }
 
-/* 양손 판정용: 음마다 악보에서 들어갈 박자 칸(g)을 붙인다 (같은 칸의 음은 한 화음으로 그려진다) */
+/* 진단용: 한 박자 칸에 들어간 음의 손 벌림을 확인한다. 손 배분은 원래 타건 시각으로 계산한다. */
 const slots = ns => ns.map(n => ({id:n.id, p:n.p, t:n.t, g:Math.round(beatPos(n.t)*TPB/gridTicks())}));
 
+// Quantize the written part only. Keep distinct attacks and complete tuplet groups.
+// Fit repeated octave strokes across beat boundaries. Never merge attacks.
+function regularOctaves(qs,trip,six,fast){
+  for(const h of ['L','R']){
+    const ns=qs.filter(q=>q.h===h).sort((a,b)=>a.n.t-b.n.t);
+    for(let i=0;i<ns.length;){
+      let j=i+1;
+      while(j<ns.length && Math.abs(ns[j].n.p-ns[j-1].n.p)===12 &&
+        (j===i+1||ns[j].n.p===ns[j-2].n.p) && ns[j].n.t-ns[j-1].n.t<.16) j++;
+      const run=ns.slice(i,j), first=run[0], last=run.at(-1);
+      const span=last.tick-first.tick;
+      if(run.length>=7 && span/(run.length-1)>3.32 && span/(run.length-1)<4.65){
+        const start=Math.round(first.tick/T6)*T6;
+        const end=start+(run.length-1)*T6;
+        const lo=Math.floor(start/TPB),hi=Math.floor(end/TPB);
+        const rest=ns.filter((q,k)=>(k<i||k>=j) && q.start>=lo*TPB && q.start<(hi+1)*TPB);
+        if(start>=leadTicks && (!i||ns[i-1].start<start) && (j===ns.length||ns[j].start>end) &&
+           rest.every(q=>q.start%T6===0 || Math.abs(q.tick-Math.round(q.tick/TPB)*TPB)<T32 ||
+             (q.start>end+T6 && rest.filter(x=>x.start===q.start).length>=2 &&
+              rest.every(x=>x.start===q.start || Math.abs(q.start-x.start)>T6))) && run.every((q,k)=>Math.abs(q.tick-start-k*T6)<T8*.65)){
+          for(const q of rest) if(q.start>end+T6 && q.start%T6){
+            q.start=Math.round(q.start/T6)*T6;
+            q.end=Math.max(q.start+T6,Math.min((hi+1)*TPB,Math.round(q.end/T6)*T6));
+            q.keyUp=q.end;
+          }
+          for(const q of rest) if(Math.abs(q.tick-Math.round(q.tick/TPB)*TPB)<T32){
+            const dest=Math.round(q.tick/TPB)*TPB;
+            if((dest<start||dest>end) && !rest.some(r=>r!==q && r.start===dest && r.n.p===q.n.p))q.start=dest;
+          }
+          for(let b=lo;b<=hi;b++){trip[h].add(b);six[h].add(b);fast[h].delete(b);}
+          run.forEach((q,k)=>{
+            q.start=start+k*T6;q.end=q.keyUp=q.start+T6;q.trip=true;q.fast=false;
+          });
+          // Resolve an incomplete final sextuplet into three eighth-note
+          // triplets only when a pair of octave chords follows at the pulse.
+          const edge=(hi+1)*TPB;
+          const tail=ns.slice(j,j+4);
+          if(end===edge-TPB+2*T6 && tail.length===4 && j+4<=ns.length &&
+             tail[0].tick>last.tick+T8 && Math.abs(tail[0].tick-edge)<T16 &&
+             Math.abs(tail[2].tick-edge-T8)<T8*.75 &&
+             [0,2].every(k=>Math.abs(tail[k].tick-tail[k+1].tick)<1 &&
+               Math.abs(tail[k].n.p-tail[k+1].n.p)===12) &&
+             (!ns[j+4] || ns[j+4].start>=edge+TPB) && !trip[h].has(hi+1)){
+            six[h].delete(hi);
+            run.slice(-3).forEach((q,k)=>{q.start=edge-TPB+k*TR;q.end=q.keyUp=q.start+TR;});
+            tail.forEach((q,k)=>{q.start=edge+(k<2?0:T8);q.end=q.keyUp=q.start+T8;q.trip=q.fast=false;});
+          }
+        }
+      }
+      i=j;
+    }
+  }
+}
+function simplifyReading(qs,trip,six,fast){
+  for (const h of ['L','R']){
+    const beats=new Map();
+    for (const q of qs) if(q.h===h){
+      const b=Math.floor(q.start/TPB);
+      if(!beats.has(b)) beats.set(b,new Map());
+      const row=beats.get(b);
+      if(!row.has(q.start)) row.set(q.start,[]);
+      row.get(q.start).push(q);
+    }
+    // Recognize recurring long-short pairs, including alternating bass and chords.
+    const pairs=new Map();
+    for(const [b,row] of beats){
+      if(row.size!==2 || !row.has(b*TPB) || six[h].has(b) || fast[h].has(b)) continue;
+      const off=[...row.keys()].find(t=>t!==b*TPB);
+      const dt=off-b*TPB;
+      if((dt===T8+T16 && row.get(off).some(q=>q.tick-b*TPB>16.5)) || row.get(off).length>1 || row.get(b*TPB).length>1 || dt<T8 || dt>T8+T16) continue;
+      // Preserve deliberately dotted and explicitly ternary rhythms.
+      if(trip[h].has(b) || row.get(off).some(q=>q.tick-b*TPB>17.4)) continue;
+      const shape=g=>g.length>1?'chord':'single';
+      pairs.set(b,{off,shape:shape(row.get(b*TPB))+shape(row.get(off))});
+    }
+    for(const [b,row] of beats){
+      if(six[h].has(b) || fast[h].has(b)) continue;
+      const pair=pairs.get(b);
+      const recurring=pair && [-4,-2,-1,1,2,4].some(d=>pairs.get(b+d)?.shape===pair.shape) &&
+        ![-1,1].some(d=>Math.abs(row.get(pair.off)[0].n.p-row.get(b*TPB)[0].n.p)<=2 && pairs.get(b+d)?.off===(b+d)*TPB+T8+T16 && pair.off===b*TPB+T8+T16);
+      if(trip[h].has(b)) continue;
+      const starts=[...row.keys()].sort((a,b)=>a-b);
+      const target=starts.map(t=>{
+        if(recurring && t===pair.off) return b*TPB+T8;
+        const near=Math.round(t/T8)*T8;
+        if(near>=(b+1)*TPB || row.size>2) return t;
+        return row.get(t).every(q=>Math.abs(q.tick-near)<=T32+1) ? near : t;
+      });
+      if(new Set(target).size!==starts.length) continue;
+
+      starts.forEach((t,i)=>{
+        for(const q of row.get(t)){
+          const delta=target[i]-t;
+          q.start=target[i];
+          for(const key of ['end','keyUp']){
+            let end=q[key]+delta;
+            if(recurring && end<=(b+1)*TPB) end=Math.max(q.start+T8,Math.round(end/T8)*T8);
+            else if(end%T32 && !trip[h].has(Math.floor(end/TPB))) end=Math.round(end/T16)*T16;
+            q[key]=Math.max(q.start+T32,end);
+          }
+        }
+      });
+    }
+  }
+}
+
+// Phase of the bar is independent of the recording start. Preserve pickup attacks.
+let leadTicks=0;
+function alignBars(vis){
+  const m=BPMEAS[S.ts];
+  leadTicks=0;
+  if(!vis.length || (!S.readable && S.barAnchor==null)) return;
+  let phase=0;
+  if(Number.isFinite(S.barAnchor)){
+    const k=Math.max(0,Math.min(BEATS.length-2,Math.round(beatPos(S.barAnchor))));
+    const shift=S.barAnchor-BEATS[k];
+    BEATS=BEATS.map(t=>t+shift);
+    phase=k%m;
+  }else if(m===4 && S.ts==='4/4'){
+    const rows=Array.from({length:Math.max(2,Math.min(64,BEATS.length))},()=>[]);
+    for(const n of vis){
+      const t=beatPos(n.t), k=Math.round(t);
+      if(rows[k] && Math.abs(t-k)<.21) rows[k].push(n);
+    }
+    const weights=Array(m).fill(0), counts=Array(m).fill(0);
+    let bassHits=0, prev=null;
+    rows.forEach((ns,i)=>{
+      counts[i%m]++;
+      const bass=ns.filter(n=>n.p<BASS_MAX && handOf(n)==='L');
+      if(!bass.length) return;
+      const low=Math.min(...bass.map(n=>n.p));
+      const pcs=new Set(ns.map(n=>n.p%12));
+      const stable=pcs.has((low+7)%12) && (pcs.has((low+4)%12)||pcs.has((low+3)%12));
+      weights[i%m]+=1+(low<48?.55:0)+(stable?1:0)+(prev!==low%12?.5:0)+Math.min(1,ns.length/6);
+      prev=low%12; bassHits++;
+    });
+    if(bassHits>=5){
+      const scores=weights.map((w,i)=>(w+.45*weights[(i+2)%m])/Math.max(1,counts[i]));
+      // A short dominant pickup resolving to a full chord is strong downbeat evidence.
+      const bass=i=>Math.min(...rows[i].map(n=>n.p));
+      const root=bass(1);
+      if(bass(0)<BASS_MAX && root<BASS_MAX && (bass(0)-root+120)%12===7 &&
+         rows[1].some(n=>(n.p-root)%12===7) && rows[1].some(n=>[3,4].includes((n.p-root)%12))) scores[1]+=1.6;
+      const best=scores.indexOf(Math.max(...scores));
+      if(scores[best]>scores[0]+.38) phase=best;
+    }
+  }
+  const pad=(m-phase)%m;
+  leadTicks=pad*TPB;
+  const step=BEATS[1]-BEATS[0];
+  for(let i=0;i<pad;i++) BEATS.unshift(BEATS[0]-step);
+}
+// Optional editorial swing notation. Only the written grid changes. A
+// recurring short backbeat in both hands is required, not just a 4/4 meter.
+function jazzPhrasing(qs,trip,six,fast){
+  if(!S.jazzReading || !S.readable || !keyLen() || gridTicks()!==T16 || S.ts!=='4/4')return;
+  const group=h=>{
+    const map=new Map();
+    for(const q of qs)if(q.h===h){
+      if(!map.has(q.start))map.set(q.start,[]);
+      map.get(q.start).push(q);
+    }
+    return map;
+  };
+  const R=group('R'), L=group('L');
+  const sorted=m=>[...m.keys()].sort((a,b)=>a-b);
+  const rt=sorted(R), lt=sorted(L);
+  const pulse=(m,times)=>compingPulse(times.map(t=>({start:t,keyUp:Math.max(...m.get(t).map(q=>q.keyUp))})));
+  if(!pulse(L,lt) || !pulse(R,rt))return;
+  const M=TPB*4;
+  const put=(notes,t,d)=>{
+    for(const q of notes){
+      q.start=t;q.end=q.keyUp=t+d;q.beat=Math.floor(t/TPB);q.fast=q.trip=false;
+    }
+  };
+  const beats=new Map(),bassBeats=new Map();
+  for(const t of lt){
+    const b=Math.floor(t/TPB);
+    if(!bassBeats.has(b))bassBeats.set(b,[]);
+    bassBeats.get(b).push(t);
+  }
+  for(const t of rt){
+    const b=Math.floor(t/TPB);
+    if(!beats.has(b))beats.set(b,[]);
+    beats.get(b).push(t);
+  }
+  const simple=b=>!trip.R.has(b) && !six.R.has(b) && !fast.R.has(b);
+  const stride=t=>L.get(t)?.length===1 && L.get(t)[0].n.d<.17;
+  const off=TPB-T16;
+  for(const [b,times] of beats){
+    const t=b*TPB;
+    if(t<leadTicks || six.R.has(b))continue;
+    const [a,c,d]=times;
+    const left=bassBeats.get(b)||[];
+    // Distinguish a pickup or a turn with unequal accents from a
+    // continuous triplet run. Leave actual repeated triplet beats intact.
+    if(trip.R.has(b) && times.length===3 && a===t && c===t+TR && d===t+2*TR &&
+       !trip.R.has(b-1) && !trip.R.has(b+1) && !trip.L.has(b) &&
+       R.get(c).length===1 && R.get(d).length===1){
+      const x=R.get(c)[0], y=R.get(d)[0];
+      const opening=t%M===0 && !left.length && R.get(a).length===1 &&
+        R.get(t+TPB)?.length>=2 && x.tick>c+.5 && y.n.d<x.n.d*.8;
+      const closing=(b+1)%4===0 && R.get(a).length>=2 && left.length===2 &&
+        left[0]===t && L.get(t).length>=2 && stride(left[1]) &&
+        left[1]===t+off && Math.abs(y.tick-L.get(left[1])[0].tick)<2 &&
+        Math.abs(x.n.p-y.n.p)<=2;
+      if(opening || closing){
+        trip.R.delete(b); fast.R.delete(b);
+        const one=opening?T8:T16;
+        put(R.get(a),t,one);put([x],t+one,T16);put([y],t+one+T16,TPB-one-T16);
+        if(closing){
+          put(L.get(t),t,T8);put(L.get(left[1]),t+T8,T8);
+        }
+      }
+    }
+    // A short chromatic neighbour after a sustained octave can produce one
+    // isolated 32nd. Mark its short articulation, preserving raw playback.
+    if(times.length===3 && a===t && c===t+off && d===c+T32 &&
+       R.get(c).length===2 && R.get(d).length===1 && !beats.has(b+1) &&
+       L.has(t+TPB) && (b+1)%4!==0 && !trip.R.has(b)){
+      const pair=R.get(c),n=R.get(d)[0];
+      if(Math.abs(pair[0].n.p-pair[1].n.p)===12 && n.n.d<.08 &&
+          pair.every(q=>q.keyUpTick>t+TPB+T8) && pair.some(q=>Math.abs(q.n.p-n.n.p)===1)){
+        put(pair,c,T16);put([n],t+TPB,TPB);n.shortMark=true;
+        fast.R.delete(b);
+      }
+    }
+  }
+  // Anticipated accompaniment against a moving line. Keep attacks assigned
+  // to the same sixteenth in both hands when the line is already shifted.
+  for(let i=1;i+1<lt.length;i++){
+    const t=lt[i], b=t/TPB;
+    if(!Number.isInteger(b) || lt[i-1]!==t-TPB || !simple(b) || !simple(b-1) ||
+       trip.L.has(b) || trip.L.has(b-1) || t<=leadTicks)continue;
+    const notes=L.get(t),prev=L.get(t-TPB),next=L.get(lt[i+1]);
+    const short=notes.filter(q=>q.n.d<.14).length>notes.length/2;
+    if(!short || notes.some(q=>q.roll) || prev.some(q=>q.roll || q.keyUpTick>t+T16))continue;
+    const runs=k=>(beats.get(k)||[]).filter(s=>R.get(s).length===1 && s%T16===0).length;
+    const moving=runs(b-1)>=3 && runs(b)>=3 && runs(b+1)>=3;
+    const prevHit=t-T16;
+    // An overlapping sustain in both hands signals a shared accent.
+    // Preserve separated hits when the right chord already released.
+    const sharedAccent=notes.some(q=>q.keyUpTick>t+T8) &&
+      R.get(prevHit)?.some(q=>q.keyUpTick>t+T8);
+    const alignChord=b%4===3 && notes.length>=2 && prev.length===1 &&
+      ((sharedAccent && R.get(prevHit)?.length>=2 && !R.has(t) && lt[i+1]===t+off) ||
+       (runs(b-2)>=3 && runs(b-1)>=3 && runs(b)>=3 &&
+        Math.max(...notes.map(q=>q.n.p))-Math.min(...notes.map(q=>q.n.p))<=2));
+    const alignBass=b%4===2 && notes.length===1 && prev.length>=3 && next.length>=2 &&
+      lt[i+1]===t+TPB && moving && R.get(t)?.length===1;
+    if(!alignChord && !alignBass)continue;
+    if(alignBass && !R.has(prevHit)){
+      const r=R.get(t)[0],following=R.get(t+T16);
+      if(!following || following.length!==1 || !R.has(t-T8) || !R.has(t+T8) ||
+         Math.abs(r.tick-notes[0].tick)>1 || following[0].n.p-r.n.p!==1)continue;
+      put([r],prevHit,T16);put(following,t,T8);
+    }
+    put(prev,t-TPB,off);put(notes,prevHit,T16);
+    if(alignChord)for(const q of prev)q.releaseAt=prevHit;
+    for(const q of notes)q.releaseAt=t;
+  }
+}
 function compute(){
   ENV = onsetEnvelope(); trackBeats();
   const vis = S.notes.filter(visible);
-  AUTOHAND = S.handMode==='auto' && window.ScoreHands ? ScoreHands.assign(slots(vis), S.split) : new Map();
+  AUTOHAND = S.handMode==='auto' && window.ScoreHands ? ScoreHands.assign(vis, S.split) : new Map();
+  alignBars(vis);
   ROLLS = findRolls(vis);
   GRACE = findGraces(vis);
   const G = gridTicks();
@@ -426,10 +804,127 @@ function compute(){
     i = j;
   }
   ROLLS.forEach((r, id) => { if (onsetOf.has(id)) onsetOf.set(id, r.t); });   // 긁은 화음은 한 순간으로
+  // 장식된 화음의 주음은 나머지 화음의 실제 묶음 시각에 맞춘다.
+  const nearby=new Map(), visibleById=new Map();
+  if (GRACE.anchors.size) for (const n of sorted){
+    visibleById.set(n.id,n);
+    const slot=Math.floor(n.t/.025);
+    if (!nearby.has(slot)) nearby.set(slot,[]);
+    nearby.get(slot).push(n);
+  }
+  for (const [id,t] of GRACE.anchors){
+    const slot=Math.floor(t/.025);
+    const candidates=[slot-1,slot,slot+1].flatMap(i=>nearby.get(i)||[]);
+    const n=visibleById.get(id);
+    if (!n) continue;
+    const mates=candidates.filter(x=>x!==n && Math.abs(x.t-t)<.025 && handOf(x)===handOf(n));
+    if (mates.length && !mates.some(x=>x.p===n.p)){
+      const first=onsetOf.get(mates[0].id);
+      const chain=GRACE.main.get(id);
+      if(S.readable && chain?.length>1 && beatPos(n.t)-beatPos(first)>.24){
+        const mid=(first+n.t)/2;
+        for(const x of mates)onsetOf.set(x.id,mid);
+        onsetOf.set(id,mid);
+      }else onsetOf.set(id,first);
+    }
+  }
   const qs = sorted.map(n => {
     const tick = beatPos(onsetOf.get(n.id))*TPB, endTick = beatPos(soundingEnd(n))*TPB, keyUpTick = beatPos(n.t+n.d)*TPB;
     return {n, h:handOf(n), roll:ROLLS.has(n.id) && ROLLS.get(n.id).mark ? 1 : 0, tick, endTick, keyUpTick, playTick:beatPos(pedalEnd(n))*TPB, qS:Math.round(tick/G)*G, qT:Math.round(tick/TR)*TR, q32:Math.round(tick/T32)*T32, q6:Math.round(tick/T6)*T6, beat:Math.floor((tick+TPB/6)/TPB)};
   });
+  if(S.readable && G===T16){
+    // A spread chord that resolves on the downbeat belongs to the new bar.
+    const M=BPMEAS[S.ts]*TPB;
+    const nearBars=new Map();
+    for(const q of qs){
+      const boundary=Math.round(q.tick/M)*M;
+      if(Math.abs(q.tick-boundary)>T16+3)continue;
+      if(!nearBars.has(boundary))nearBars.set(boundary,[]);
+      nearBars.get(boundary).push(q);
+    }
+    for(const q of qs){
+      const b=Math.ceil(q.tick/M)*M;
+      const local=nearBars.get(b)||[];
+      // A bass octave can straddle the quantization midpoint. Align with
+      // the upper key and simultaneous chord, not a previous approach bass.
+      if(b>0 && q.h==='L' && b-q.tick>T32 && b-q.tick<=T16 &&
+         local.some(x=>x.h==='L' && Math.abs(x.tick-b)<2 && x.n.p===q.n.p+12) &&
+         local.some(x=>x.h==='R' && Math.abs(x.tick-b)<2) &&
+         !local.some(x=>x!==q && x.n.p===q.n.p && Math.abs(x.tick-b)<T32)){
+        q.tick=q.qS=q.qT=q.q6=q.q32=b;q.beat=b/TPB;continue;
+      }
+      if(b>0 && GRACE.main.has(q.n.id) && b-q.tick>T32 && b-q.tick<T16 &&
+         local.some(x=>x.h!==q.h && Math.abs(x.tick-b)<1.5) &&
+         !local.some(x=>x!==q && x.h===q.h && Math.abs(x.tick-b)<T32)){
+        q.tick=q.qS=q.qT=q.q6=q.q32=b;q.beat=b/TPB;continue;
+      }
+      if(b-q.tick<=T32 || b-q.tick>T16+.5) continue;
+      const around=nearBars.get(b)||[], early=around.filter(r=>Math.abs(r.tick-q.tick)<1.7);
+      if(early.length<3 || !early.some(r=>r.h==='L') || !early.some(r=>r.h==='R')) continue;
+      if(!around.some(r=>Math.abs(r.tick-b)<1.5 && (GRACE.main.has(r.n.id)||r.n.d>.15||
+        early.some(a=>a.h===r.h && Math.abs(a.n.p-r.n.p)===1)))) continue;
+      if(early.some(n=>around.some(r=>r!==n && r.n.p===n.n.p && Math.abs(r.tick-b)<2)))continue;
+      for(const r of early){ r.tick=r.qS=r.qT=r.q6=r.q32=b; r.beat=b/TPB; }
+    }
+  }
+  if(S.readable && G===T16){
+    const attacks=new Map();
+    for(const q of qs){
+      const k=Math.round(q.tick/TPB);
+      if(Math.abs(q.tick-TPB*k)>1.7)continue;
+      const key=q.h+k;
+      if(!attacks.has(key))attacks.set(key,[]);
+      attacks.get(key).push(q);
+    }
+    for(const group of attacks.values()){
+      if(group.length<3 || group.some(q=>q.roll) || new Set(group.map(q=>q.n.p)).size!==group.length)continue;
+      const t=group.reduce((v,q)=>v+q.tick,0)/group.length;
+      for(const q of group){
+        q.tick=t;q.qS=q.qT=q.q6=q.q32=Math.round(t/TPB)*TPB;
+        onsetOf.set(q.n.id,timeAt(t/TPB));
+      }
+    }
+  }
+  if(S.readable && G===T16){
+    // A short pair of separated bass keys played just before the beat can
+    // be a single staggered accompaniment chord, not a pair of sextuplets.
+    const low=qs.filter(q=>q.h==='L').sort((a,b)=>a.tick-b.tick);
+    for(let i=1;i<low.length;i++){
+      const a=low[i-1],b=low[i],gap=b.tick-a.tick;
+      const t=Math.round((a.tick+b.tick)/(2*T16))*T16;
+      if(t%TPB!==TPB-T16 || gap<=2 || gap>T6+.25 || a.n.d>.14 || b.n.d>.14 ||
+         Math.abs(b.n.p-a.n.p)<4 || Math.abs(b.n.p-a.n.p)>12 ||
+         (low[i-2] && low[i-2].tick>t-T8) || (low[i+1] && low[i+1].tick<t+T8))continue;
+      a.tick=b.tick=a.qS=b.qS=t;
+      a.beat=b.beat=Math.floor(t/TPB);
+      onsetOf.set(a.n.id,timeAt(t/TPB));onsetOf.set(b.n.id,timeAt(t/TPB));
+    }
+  }
+  // 규칙적인 단음 진행이 박의 경계에 걸려도 한 음씩 같은 간격을 유지한다.
+  if (G===T16) for (const h of ['R','L']){
+    const onsets=new Map();
+    for (const q of qs) if (q.h===h){
+      if (!onsets.has(q.tick)) onsets.set(q.tick,[]);
+      onsets.get(q.tick).push(q);
+    }
+    const seq=[...onsets.keys()].sort((a,b)=>a-b);
+    for (let i=0;i<seq.length;){
+      let j=i+1;
+      while (j<seq.length && Math.abs(seq[j]-seq[j-1]-G)<=G*.29) j++;
+      if (j-i>=4){
+        const run=seq.slice(i,j);
+        let start=G*Math.round(run.reduce((s,t,k)=>s+t-k*G,0)/run.length/G);
+        if(S.readable && run.length>=8 && Math.abs(run[0]-Math.round(run[0]/G)*G)<G*.45 &&
+          run.every((t,k)=>Math.abs(t-Math.round(run[0]/G)*G-k*G)<G*.94))
+          start=Math.round(run[0]/G)*G;
+        if (start>=0 && (!i || seq[i-1]<start-G/2) && (j===seq.length || seq[j]>start+(run.length-.5)*G)
+            && run.every((t,k)=>Math.abs(t-start-k*G)<G*.94)){
+          run.forEach((t,k)=>onsets.get(t).forEach(q=>{q.qS=start+k*G; q.straight=true;}));
+        }
+      }
+      i=j;
+    }
+  }
   const trip = {R:new Set(), L:new Set()};
   if (S.triplet && G < TPB){
     for (const h of ['R','L']){
@@ -437,8 +932,18 @@ function compute(){
       qs.forEach(q => { if (q.h!==h) return; if (!by.has(q.beat)) by.set(q.beat,[]); by.get(q.beat).push(q); });
       by.forEach((arr,b) => {
         // 셋잇단 자리(⅓, ⅔ 박)에 음이 두 개 이상 정확히 있고, 셋잇단으로 볼 때 오차가 절반 이하일 때만
-        const onTrip = arr.filter(q => { const r=((q.qT%TPB)+TPB)%TPB; return (r===TR||r===2*TR) && Math.abs(q.tick-q.qT)<TPB/12; }).length;
-        if (onTrip < 2) return;
+        // 화음의 음 개수가 아니라 서로 다른 타건 위치로 셋잇단음표를 판정한다.
+        arr = [...new Map(arr.map(q=>[q.tick,q])).values()];
+        const onTrip = new Set(arr.filter(q=>{
+          const r=((q.qT%TPB)+TPB)%TPB;
+          return (r===TR || r===2*TR) && Math.abs(q.tick-q.qT)<TPB/12;
+        }).map(q=>q.qT)).size;
+        if (onTrip < 2 || arr.some(q=>q.straight)) return;
+        if(S.readable && arr.length===3){
+          const times=arr.map(q=>q.tick).sort((a,b)=>a-b);
+          if(Math.abs((times[1]-times[0])-(times[2]-times[1]))>T32 &&
+             times[0]-b*TPB<2 && times[1]-b*TPB>9 && times[2]-b*TPB>=15.5)return;
+        }
         let eS=0, eT=0; arr.forEach(q => { eS+=Math.abs(q.tick-q.qS); eT+=Math.abs(q.tick-q.qT); });
         if (eT < eS*0.5) trip[h].add(b);
       });
@@ -454,6 +959,17 @@ function compute(){
       by.forEach((arr,b) => {
         const cl = [...new Map(arr.map(q => [onsetOf.get(q.n.id), q])).values()];   // 따로 친 묶음마다 하나
         const n16 = new Set(cl.map(q => q.qS)).size, n32 = new Set(cl.map(q => q.q32)).size, n6 = S.triplet ? new Set(cl.map(q => q.q6)).size : 0;
+        // 같은 간격의 빠른 교대음은 개별 오차보다 전체 주기를 우선한다.
+        const ticks=cl.map(q=>q.tick).sort((a,b)=>a-b);
+        const step=ticks.length>1 ? (ticks[ticks.length-1]-ticks[0])/(ticks.length-1) : 0;
+        if (S.triplet && ticks.length>=5 && n6===ticks.length && Math.abs(step-T6)<.55 &&
+            ticks.every((t,i)=>!i || Math.abs(t-ticks[i-1]-step)<1.6)){
+          six[h].add(b); trip[h].add(b); return;
+        }
+        if(S.readable && ticks.length===3 && ticks[0]-b*TPB>T6 &&
+           ticks[1]-ticks[0]>T8*.72 && ticks[2]-ticks[1]<T6 && cl.some(q=>GRACE.main.has(q.n.id))){
+          fast[h].add(b);trip[h].delete(b);return;
+        }
         if (n16 >= cl.length || Math.max(n32, n6) <= n16) return;
         const e32 = cl.reduce((s,q) => s + Math.abs(q.tick-q.q32), 0), e6 = cl.reduce((s,q) => s + Math.abs(q.tick-q.q6), 0);
         if (n6 > n32 || (n6 === n32 && e6 <= e32*1.5)){ six[h].add(b); trip[h].add(b); }
@@ -467,7 +983,7 @@ function compute(){
     if (six[q.h].has(rb) || fast[q.h].has(rb)) q.beat = rb;
     q.trip = trip[q.h].has(q.beat); q.fast = fast[q.h].has(q.beat);
     const tg = six[q.h].has(q.beat) ? T6 : TR;     // 셋잇단 박의 칸 크기
-    q.start = Math.max(0, q.trip ? Math.round(q.tick/tg)*tg : q.fast ? q.q32 : q.qS);
+    q.start = Math.max(leadTicks, q.trip ? Math.round(q.tick/tg)*tg : q.fast ? q.q32 : q.qS);
     if (q.trip){
       const e3 = Math.round(q.endTick/tg)*tg;
       q.end = e3 <= (q.beat+1)*TPB ? Math.max(q.start+tg, e3) : Math.max(q.start+tg, Math.round(q.endTick/G)*G);
@@ -543,6 +1059,169 @@ function compute(){
     }
   }
 
+  if(S.readable && G===T16 && S.triplet) regularOctaves(qs,trip,six,fast);
+  // Unify keys of one close voicing if another hand split its onset.
+  if(S.readable && G===T16) for(const h of ['L','R']){
+    const sorted=qs.filter(q=>q.h===h).sort((a,b)=>a.n.t-b.n.t);
+    for(let i=0;i<sorted.length;){
+      let j=i+1;
+      while(j<sorted.length && sorted[j].n.t-sorted[i].n.t<.029)j++;
+      const cluster=sorted.slice(i,j), st=Math.min(...cluster.map(q=>q.start));
+      if(cluster.length>=2 && st%TPB===0 && new Set(cluster.map(q=>q.n.p)).size===cluster.length &&
+         cluster.every(q=>q.start-st<=T16 && !q.fast && !q.trip && Math.abs(beatPos(q.n.t)*TPB-st)<2)){
+        for(const q of cluster)q.start=st;
+      }
+      i=j;
+    }
+  }
+  // Rejoin staggered voicings before quantization turns them into two attacks.
+  if(S.readable && G===T16){
+    const line=qs.filter(q=>q.h==='R').sort((a,b)=>a.tick-b.tick);
+    for(let i=0;i<line.length;){
+      let j=i+1;
+      while(j<line.length && line[j].tick-line[i].tick<1.65)j++;
+      const group=line.slice(i,j), t=group.at(-1).qS;
+      const pitches=group.map(q=>q.n.p);
+      if(group.length>=3 && group.length<=5 && t%TPB===TPB-T16 &&
+         Math.max(...pitches)-Math.min(...pitches)<=12 &&
+         new Set(pitches).size===pitches.length && group.every(q=>q.qS===t && !q.fast && !q.trip) &&
+         (!i || line[i-1].start<t) && (j===line.length||line[j].start>t)){
+        for(const q of group){q.start=t;q.end=Math.max(t+T16,q.end);q.keyUp=Math.max(t+T16,q.keyUp);}
+      }
+      i=j;
+    }
+  }
+  if(S.readable && G===T16){
+    // Prefer a single pair of 32nds at the end of a beat to a dotted
+    // 16th and an isolated short note. Keep dense runs on their own grid.
+    for(const h of ['L','R']){
+      const rows=new Map();
+      for(const q of qs)if(q.h===h){
+        const b=Math.floor(q.start/TPB);
+        if(!rows.has(b))rows.set(b,new Map());
+        const row=rows.get(b);
+        if(!row.has(q.start))row.set(q.start,[]);
+        row.get(q.start).push(q);
+      }
+      for(const [b,row] of rows){
+        const t=b*TPB;
+        if(trip[h].has(b))continue;
+        if(row.size===3 && row.has(t+T16) && row.has(t+T8+T32) && row.has(t+T8+T16) &&
+           row.get(t+T16).some(q=>GRACE.main.has(q.n.id))){
+          for(const start of [t+T8+T32,t+T8+T16])for(const q of row.get(start)){
+            q.start+=T32;q.keyUp=q.end=q.start+T32;
+          }
+          for(const q of row.get(t+T16))q.end=q.keyUp=t+T8+T16;
+        }
+        if(row.size===3 && row.has(t) && row.has(t+T32) && row.has(t+T8+T16) &&
+           row.get(t).length===1 && row.get(t+T32).length===1 &&
+           Math.abs(row.get(t)[0].n.p-row.get(t+T32)[0].n.p)===12){
+          const a=row.get(t)[0],d=row.get(t+T32)[0];
+          a.keyUp=a.end=d.start=t+T16;d.keyUp=d.end=t+TPB-T16;
+        }
+      }
+    }
+  }
+  // 격자 변경 경계에서 셋잇단과 일반 분할을 한 박에 섞지 않는다.
+  for (const h of ['R','L']){
+    const byBeat=new Map();
+    for (const q of qs) if (q.h===h){
+      const b=Math.floor(q.start/TPB);
+      if (!byBeat.has(b)) byBeat.set(b,[]);
+      byBeat.get(b).push(q);
+    }
+    for (const [b,notes] of byBeat){
+      const off=notes.filter(q=>q.start%TPB);
+      if (!off.length) continue;
+      if (off.some(q=>q.start%T6!==0)){
+        trip[h].delete(b); six[h].delete(b);
+        for (const q of off) if (q.start%T32){
+          q.start=Math.round(q.start/T32)*T32;
+          q.end=Math.max(q.end,q.start+T32);
+        }
+      }
+    }
+  }
+  if(S.readable) simplifyReading(qs,trip,six,fast);
+  if(S.readable && G===T16){
+    // Re-evaluate a late first note against the bass and the following
+    // pulse. A whole phrase must not drift because of one late attack.
+    const bars=new Map(), M=BPMEAS[S.ts]*TPB;
+    for(const q of qs){
+      const m=Math.floor(q.start/M)*M;
+      if(!bars.has(m))bars.set(m,{L:[],R:[]});
+      bars.get(m)[q.h].push(q);
+    }
+    for(const [m,{L,R}] of bars){
+      const line=R.slice().sort((a,b)=>a.start-b.start);
+      const start=line.slice(0,3);
+      if(line.length>=4 && line[3].start===m+TPB && L.some(q=>q.start===m) &&
+         start[0].tick-m<T32 && start.every((q,i)=>!q.fast && !q.trip &&
+            q.start===m+(i+1)*G && Math.abs(q.tick-q.start+G)<G*.75) &&
+         start[2].tick-start[0].tick>2*G){
+        start.forEach((q,i)=>{q.start=m+i*G;q.end=q.keyUp=q.start+(i===2?T8:T16);});
+      }
+      for(let i=1;i<line.length-1;i++){
+        const q=line[i], t=q.start;
+        if(t%TPB!==TPB-T16 || q.trip || q.fast || trip.R.has(Math.floor(t/TPB)) ||
+           t-line[i-1].start<TPB || line[i+1].start!==t+T16 || q.tick>t-2 ||
+           q.keyUpTick-q.tick>T16 || !L.some(x=>x.start===t+T16))continue;
+        q.start-=T16; q.end=q.keyUp=t+T16;
+      }
+    }
+  }
+  if(S.readable && G===T16 && keyLen()){
+    // Fit continuous eighth-note phrases to one swing pulse. An isolated
+    // dotted pair is not enough evidence to displace either onset.
+    const byTime=new Map(), left=new Map(), barTicks=TPB*BPMEAS[S.ts];
+    for(const q of qs)if(q.h==='L'){
+      if(!left.has(q.start))left.set(q.start,[]);
+      left.get(q.start).push(q);
+    }
+    for(const q of qs)if(q.h==='R'){
+      if(!byTime.has(q.start))byTime.set(q.start,[]);
+      byTime.get(q.start).push(q);
+    }
+    const times=[...byTime.keys()].sort((a,b)=>a-b);
+    for(let i=0;i<times.length;){
+      let j=i+1;
+      const aligned=k=>Math.round(byTime.get(times[k])[0].tick/T8)*T8;
+      const near=k=>byTime.get(times[k]).every(q=>!q.trip && !q.fast && !trip.R.has(Math.floor(q.start/TPB)) &&
+        Math.floor(q.start/TPB)===Math.floor(aligned(k)/TPB) && Math.abs(q.tick-aligned(k))<=4.6);
+      while(j<times.length && Math.floor(times[j]/barTicks)===Math.floor(times[i]/barTicks) && near(j-1) && near(j) && aligned(j)-aligned(j-1)===T8)j++;
+      if(j-i>=4 && (!i || times[i-1]<aligned(i)) && (j===times.length || times[j]>aligned(j-1)) &&
+         times.slice(i,j).filter((t,k)=>t!==aligned(i+k)).length>=2 &&
+         times.slice(i,j).every(t=>byTime.get(t).length<=2) &&
+         times.slice(i,j).some(t=>t%TPB===T16 || byTime.get(t).some(q=>GRACE.main.has(q.n.id)))){
+        const endIndex=j-i>=4 && times[i]%TPB===T16 && times[i+1]%TPB===TPB-T16 ? i+2:j;
+        for(let k=i;k<endIndex;k++){
+          const dest=aligned(k);
+          for(const q of byTime.get(times[k])){
+            q.start=dest;q.end=q.keyUp=dest+T8;
+          }
+          const bass=left.get(times[k]);
+          if(bass?.length===1 && !left.has(dest) && Math.abs(bass[0].tick-dest)<=4 && !trip.L.has(Math.floor(dest/TPB))){
+            const q=bass[0];q.start=dest;q.keyUp=q.end=dest+T8;
+          }
+        }
+      }
+      i=j;
+    }
+    // Phrase endings: a paired chord and its final resolving tone share a
+    // beat when there is a full beat of space before the end of the bar.
+    const M=BPMEAS[S.ts]*TPB;
+    for(const h of ['L','R']){
+      const line=qs.filter(q=>q.h===h).sort((a,b)=>a.start-b.start);
+      const last=line.at(-1), prev=line.at(-2);
+      if(!prev || prev.start%TPB || last.start-prev.start!==T16 ||
+         last.start%M>M-TPB || last.n.d<.15 || !line.some(q=>q.start===prev.start && q.n.d>=.2) ||
+         trip[h].has(prev.start/TPB) || line.filter(q=>q.start===prev.start).length<2)continue;
+      last.start=prev.start+T8;last.end=last.keyUp=prev.start+TPB;
+      for(const q of line)if(q.start===prev.start)q.end=q.keyUp=last.start;
+    }
+  }
+  jazzPhrasing(qs,trip,six,fast);
+  for(const q of qs) if(q.start<leadTicks){ q.start=leadTicks; q.end=Math.max(q.end,leadTicks+T16); }
   // 성부: 같은 손이 음을 누르고 있는 동안 새 음을 치면 두 성부로 나눈다.
   // 누르고 있는 음이 그동안 친 음들보다 위에 있으면 위 성부(멜로디를 누른 채 아래가 움직임),
   // 아래에 있으면 아래 성부(베이스를 누른 채 위가 움직임). 위아래로 섞이면 오른손은 맨 위 음, 왼손은 맨 아래 음 기준.
@@ -550,7 +1229,7 @@ function compute(){
   // 같이 치고 같이 뗀 음은 한 화음으로 둔다 (그래야 성부가 엇갈리지 않는다).
   for (const h of ['R','L']){
     const mine = qs.filter(q => q.h===h);
-    const over = q => q.keyUp - q.start >= TPB ? mine.filter(o => o.start > q.start && o.start <= q.keyUp - T8) : [];
+    const over = q => q.keyUp - q.start >= (S.readable ? TPB+T8 : TPB) ? mine.filter(o => o.start > q.start && o.start <= q.keyUp - T8) : [];
     const side = new Map(), ovOf = new Map();
     mine.forEach(q => {
       q.v = 1;
@@ -588,6 +1267,8 @@ function compute(){
     const m = new Map();
     list.forEach(q => { let c=m.get(q.start);
       if (!c){ c={start:q.start, end:q.end, keyUp:q.keyUp, byP:new Map(), roll:0}; m.set(q.start,c); }
+      if(q.releaseAt)c.releaseAt=q.releaseAt;
+      if(q.shortMark)c.shortMark=true;
       c.byP.set(q.n.p, q.n.id); c.end=Math.max(c.end,q.end); c.keyUp=Math.max(c.keyUp,q.keyUp); if (q.roll) c.roll = q.roll; });
     return [...m.values()].sort((a,b) => a.start-b.start);
   };
@@ -598,9 +1279,26 @@ function compute(){
   }
   const M = BPMEAS[S.ts]*TPB;
   const lastTick = Math.max(M, ...qs.map(q => q.end)), nMeas = Math.ceil(lastTick/M);
+  if(S.readable && keyLen() && compingPulse(ch.L.all)){
+    const runs=new Map();
+    for(const c of ch.R.all){
+      const b=Math.floor(c.start/TPB);
+      if(c.byP.size===1 && c.start%T16===0)runs.set(b,(runs.get(b)||0)+1);
+    }
+    for(const list of Object.values(ch.L)) for(const [idx,c] of list.entries()){
+      const b=c.start/TPB;
+      const before=list[idx-1],after=list[idx+1];
+      const changing=after && before && [...after.byP.keys()].some(k=>!before.byP.has(k));
+      c.runningAbove=runs.get(b)>=3 && runs.get(b-1)>=3 && runs.get(b-2)>=3;
+      c.detached=b%4===2 && c.byP.size===1 && before?.start===c.start-TPB &&
+        before.byP.size>=3 && after?.start===c.start+TPB &&
+        (changing || after.byP.size>=3) && runs.get(b)>=3 &&
+        runs.get(b-1)>=3 && runs.get(b+1)>=3 && !six.R.has(b);
+    }
+  }
   const ends = {}, fill = (+S.fill || 6)*TPB/12;           // 이 길이(틱) 이하의 빈틈은 앞 음을 늘려 채운다 (쉼표 채우기 설정)
   for (const h of ['R','L']) ends[h] = {all:chordEnds(ch[h].all, trip[h], six[h], M, nMeas*M, fill), v1:chordEnds(ch[h].v1, trip[h], six[h], M, nMeas*M, fill), v2:chordEnds(ch[h].v2, trip[h], six[h], M, nMeas*M, fill)};
-  const k = detectKey(), key = S.key==='auto' ? k.key : KEYS.find(x => x.id===S.key);
+  const k = detectKey(-S.shift), orig = S.key==='auto' ? k.key : KEYS.find(x => x.id===S.key), key = S.shift ? keyOfPc(orig.pc + S.shift) : orig;
   const measures = [], clefNow = {R:'treble', L:'bass'};
   for (let i=0; i<nMeas; i++){
     const m0=i*M, m1=m0+M, meas = {index:i};
@@ -624,12 +1322,14 @@ function compute(){
     measures.push(meas);
   }
   const result = [];
-  qs.forEach(q => {
+  if(S.readable){
+    for(const n of vis) result.push({t:n.t,d:pedalEnd(n)-n.t,p:n.p,v:n.v,h:handOf(n)});
+  } else qs.forEach(q => {
     const t0=timeAt(q.start/TPB), t=ROLLS.has(q.n.id) ? t0 + q.n.t - ROLLS.get(q.n.id).t : t0;   // 재생은 페달로 울리는 길이까지, 긁은 화음은 실제로 긁은 대로
     result.push({t, d:Math.max(0.05, timeAt(Math.max(q.end, q.playTick)/TPB)-t), p:q.n.p, v:q.n.v, h:q.h});
-    (GRACE.main.get(q.n.id) || []).forEach(g => result.push({t:t-(q.n.t-g.t), d:g.d, p:g.p, v:g.v, h:q.h}));
+    (GRACE.main.get(q.n.id) || []).forEach(g => result.push({t:Math.max(0,t-(q.n.t-g.t)), d:g.d, p:g.p, v:g.v, h:q.h}));
   });
-  A = {trip, fast, six, chords: S.chords ? detectChords(vis, key) : [], measures, M, crowd, auto:k, key, result: result.sort((a,b) => a.t-b.t)};
+  A = {trip, fast, six, chords: S.chords ? detectChords(vis, key) : [], measures, M, crowd, auto:k, orig, key, result: result.sort((a,b) => a.t-b.t)};
 }
 
 /* 음을 오선 위치(온음 단위, C0 = 0)로 */
@@ -648,7 +1348,7 @@ function clefCost(ps, clef, flats){
 }
 /* 한 마디의 음자리표: 그대로 / 마디 처음부터 바꾸기 / 마디 중간 박 경계에서 한 번 바꾸기 중 부담이 가장 적은 것.
  * 바꾸는 데도 부담을 매겨 마디마다 오가지 않게 한다. notes: [{p, tick, end}] */
-const CLEF_SWITCH_COST = 3, CLEF_MID_COST = 4;
+const CLEF_SWITCH_COST = 7, CLEF_MID_COST = 14;
 function chooseClefs(notes, prev, flats, m0, beats){
   const other = c => c==='treble' ? 'bass' : 'treble';
   const cost = (arr, c) => clefCost(arr.map(x => x.p), c, flats);
@@ -672,6 +1372,15 @@ function gracesOf(c){
   for (const id of c.byP.values()) (GRACE.main.get(id) || []).forEach(g => { if (!out.includes(g)) out.push(g); });
   return out.sort((a,b) => a.t-b.t || a.p-b.p);
 }
+function graceGroups(gs){
+  const groups=[];
+  for (const g of gs){
+    const last=groups[groups.length-1];
+    if (last && g.t-last[0].t<.024 && last.every(n=>n.p!==g.p)) last.push(g);
+    else groups.push([g]);
+  }
+  return groups.map(a=>a.sort((x,y)=>x.p-y.p));
+}
 function graceAccidental(p, key){
   const scale = [0,2,4,5,7,9,11].map(x => (x+key.pc)%12);
   if (scale.includes(p%12)) return null;
@@ -680,7 +1389,15 @@ function graceAccidental(p, key){
 }
 
 /* 한 성부의 화음마다 악보에 쓸 끝 틱. 마디선을 넘으면 다음 마디로 붙임줄로 이어진다 (Map: 화음 → 끝 틱) */
+// Learn the short off-beat chord pattern from the written part. Do not
+// apply these shorthand durations to sustained parts or pedal notation.
+function compingPulse(chs){
+  if(!S.readable || !keyLen() || S.ts!=='4/4' || gridTicks()!==T16)return false;
+  const clipped=chs.filter(c=>c.start%TPB===TPB-T16 && c.keyUp-c.start<=T8);
+  return clipped.length>=3 && clipped.length>=chs.length*.07;
+}
 function chordEnds(chs, trip, six, M, endTick, fill){
+  const comp=compingPulse(chs);
   const tg = b => six.has(b) ? T6 : TR;
   const snapEnd = e => { const b = Math.floor(e/TPB); return trip.has(b) && e%TPB ? Math.round(e/tg(b))*tg(b) : e; };
   const ends = new Map();
@@ -692,6 +1409,60 @@ function chordEnds(chs, trip, six, M, endTick, fill){
     // 셋잇단 박 안에서 실제로 뗀 음은 페달·빈틈 채우기로 박을 넘겨 늘리지 않는다 (붙임줄 + 같은 음 재타건이 생긴다)
     const b0 = Math.floor(c.start/TPB);
     if (trip.has(b0) && c.keyUp <= (b0+1)*TPB + TPB/6) e = Math.min(e, (b0+1)*TPB);
+    if(S.readable && !trip.has(b0)){
+      // Keep regular comping pulses; avoid filling a short chord across a beat.
+      const beatEnd=(b0+1)*TPB;
+      const stab=c.start%TPB===T8+T16 && chs[i-1]?.start===beatEnd-TPB &&
+        c.byP.size>=2 && nxt-beatEnd>=T16 && c.keyUp<=beatEnd+T16;
+      if(stab) e=beatEnd;
+      else if(c.start%TPB===0 && nxt-c.start===TPB && c.keyUp<=c.start+T8 && fill>=T8)
+        e=Math.min(bar,c.start+TPB);
+      else if(c.start%T8===0 && e>beatEnd && e-beatEnd<=T16 && c.keyUp<=beatEnd+T32)
+        e=beatEnd;
+      else if(c.start%TPB===0 && nxt-c.start===T8+T16 && c.byP.size>1 && fill>=T8)
+        e=nxt;
+    }
+    if(S.readable && keyLen() && !trip.has(b0)){
+      const down=(b0+1)*TPB, barEnd=(Math.floor(c.start/M)+1)*M;
+      // Avoid implicit ties created solely by filling a gap.
+      if(e>barEnd && c.keyUp<=barEnd+T16)e=barEnd;
+      if(e>down && c.start%TPB!==0 && c.keyUp<=down+T32 && nxt>=down+T16)e=down;
+
+      if(c.start%TPB===0 && nxt===down-T16 && fill>=T8)e=nxt;
+      if(e-c.start===TPB+T16 && c.keyUp<=c.start+TPB)e=c.start+TPB;
+      // Use a beat boundary when quantizing the release would otherwise require a tie.
+      if(c.start%TPB===0 && e-c.start>TPB && e%TPB && e-c.keyUp>0 && c.keyUp<=Math.floor(e/TPB)*TPB+T32)
+        e=Math.floor(e/TPB)*TPB;
+      if(c.start%TPB===TPB-T16 && c.byP.size>1 && e>down && e<down+TPB && c.keyUp<=down+T16)e=down;
+      if(c.start%TPB===0 && nxt-c.start>=2*TPB && c.keyUp-c.start<=T8 && c.byP.size>1 && fill>=T8)e=down;
+
+      if(c.start%TPB===0 && e-c.start>TPB && e%TPB && c.keyUp<=Math.floor(e/TPB)*TPB+T8)
+        e=Math.floor(e/TPB)*TPB;
+
+      if(c.start%TPB===0 && c.byP.size>=2 && e-c.start===T16 && nxt>=down && fill>=T8)e=down;
+      if(c.start%TPB===TPB-T16 && e>down && nxt>=down+T16 &&
+         (c.keyUp<=c.start+T8 || (c.byP.size>1 && c.keyUp<=down+T8))) e=down;
+    }
+    if(comp && !trip.has(b0)){
+      const down=(b0+1)*TPB, off=c.start%TPB, span=nxt-c.start;
+      // In repeated syncopations a final sixteenth releases on the pulse.
+      // Never cut a deliberate long sustain, or a non-chord melodic tie.
+      if(off===TPB-T16 && span>=TPB-T16 && e>down &&
+          (c.byP.size>=2 || chs[i-1]?.start===down-TPB) &&
+          c.keyUp<=c.start+TPB*2+T16)e=down;
+      if(off===0 && c.byP.size>=3 && span>TPB*2 && span<M &&
+         chs[i+1]?.start%TPB===TPB-T16 && e-c.start<=TPB*2 && c.keyUp<=c.start+TPB*2+T16)
+        e=down;
+      if(off===0 && span===TPB && e<down && fill>=T8 && c.byP.size>=2)e=down;
+      // During a continuous scalar run, release a detached supporting hit
+      // instead of filling the entire following beat.
+      if(c.detached && span>=TPB && off===0 && c.keyUp-c.start<=T16)e=Math.min(e,c.start+T16);
+      if(off===0 && c.byP.size>1 && c.keyUp-c.start<=T16 && span>=TPB &&
+          down%M===0 && chs[i-1]?.start===c.start-TPB && chs[i-1].byP.size===1 &&
+          c.runningAbove && Math.max(...c.byP.keys())-Math.min(...c.byP.keys())<=2)e=Math.min(e,c.start+T16);
+      if(off===T16 && span>=TPB && c.keyUp>=down-T16 && c.keyUp<=down && e<down && fill>=T8)e=down;
+    }
+    if(c.releaseAt)e=Math.min(nxt,c.releaseAt);
     e = snapEnd(e);
     if (e <= c.start) e = Math.min(nxt, c.start + (trip.has(b0) ? tg(b0) : T16));
     ends.set(c, Math.min(e, endTick));
@@ -746,7 +1517,8 @@ function pieces(it, trip){
   else {
     const fill = r => { for (const [t,d] of STRAIGHT) while (r>=t){ out.push({d, ticks:t, trip:false}); r-=t; } };
     // 한 음표로 못 쓰는 길이면 박 경계에서 끊는다 (붙임줄이 박 경계에 오게)
-    const head = it.s%TPB && !STRAIGHT.some(([t]) => t===L) ? Math.min(L, TPB - it.s%TPB) : 0;
+    const restBreak=S.readable && !it.c && it.s%TPB && L>TPB-it.s%TPB;
+    const head = it.s%TPB && (restBreak || !STRAIGHT.some(([t]) => t===L)) ? Math.min(L, TPB - it.s%TPB) : 0;
     fill(head); fill(L-head);
   }
   return out;
@@ -782,6 +1554,8 @@ const clefTickOf = st => { if (!st.change) return null; const it = st.voices[0].
 /* 보이지 않는 음자리표: 다른 보표·성부에 음자리표가 들어가는 박에서 같은 폭을 비워, 같은 박의 음표가 세로로 맞게 한다
  * (음자리표는 그 박의 음표를 오른쪽으로 미는데, 음자리표가 없는 쪽 음표는 그대로라 어긋난다) */
 let CLEF_SPACERS = true;   // 점검용 (__dev.clefAlign(false)로 끄고 비교)
+// 성부의 음표들을 보표에 붙인다 (Voice.setStave는 음표까지 내려가지 않는다). 물결선(Stroke)이 같은 박의 다른 보표 음 높이까지 읽기 때문에 그리기 전에 양손 모두 붙여 둔다
+const onStave = (vs, stave) => vs.forEach(v => v.voice.getTickables().forEach(t => t.setStave(stave)));
 function clefSpacer(clef){ const n = new VF.ClefNote(clef, 'small'); n.draw = function(){ this.setRendered(); }; return n; }
 
 /* staff: {clef, change} — 마디 중간에 음자리표가 바뀌면 그 뒤 음표는 새 음자리표로 그린다.
@@ -801,15 +1575,16 @@ function buildVoice(items, staff, trip, key, ts, stem=0, ghost=false, showClef=f
       // 음자리표가 들어간 박 이후 첫 조각 앞에 (그 박에 걸쳐 이어지는 음이면 다음 조각 앞에). 음자리표 뒤로는 그 보표가 계속 밀리기 때문
       while (spacers.length && tk >= spacers[0]){ notes.push(clefSpacer(clef)); spacers = spacers.slice(1); }
       const sn = makeNote(it.c, pc.d, clef, key, stem, (ghost || it.ghost) && !pc.trip);
-      at.push({tick:tk, sn}); tk += pc.ticks;
+      const t0 = tk; at.push({tick:tk, sn}); tk += pc.ticks;
       if (k===0 && it.c && it.s===it.c.start){
         // 긁은 화음: 이 보표에 두 음 넘게 있으면 물결선
         if (it.c.roll && it.c.byP.size > 1) sn.addStroke(0, new VF.Stroke(VF.Stroke.Type.ARPEGGIO_DIRECTIONLESS));
         const gs = gracesOf(it.c);
         if (gs.length){
-          const gn = gs.map(g => {
-            const n = new VF.GraceNote({keys:[vfKey(g.p, key.flats)], duration:gs.length>1?'16':'8', slash:gs.length===1, clef});
-            const acc = graceAccidental(g.p, key); if (acc) n.addModifier(new VF.Accidental(acc), 0);
+          const clusters=graceGroups(gs);
+          const gn = clusters.map(notes => {
+            const n = new VF.GraceNote({keys:notes.map(g=>vfKey(g.p,key.flats)), duration:clusters.length>1?'16':'8', slash:clusters.length===1, clef});
+            notes.forEach((g,i)=>{ const acc=graceAccidental(g.p,key); if (acc) n.addModifier(new VF.Accidental(acc),i); });
             return n;
           });
           const group = new VF.GraceNoteGroup(gn, true);
@@ -821,7 +1596,7 @@ function buildVoice(items, staff, trip, key, ts, stem=0, ghost=false, showClef=f
       if (k===0 && it.cont) tieIn = sn;
       tieFrom = it.c && (k<ps.length-1 || it.tie) ? sn : null;
       notes.push(sn);
-      if (it.c) hits.push({sn, c:it.c});
+      if (it.c) hits.push({sn, c:it.c, t0, t1:tk});   // t0~t1: 이 조각이 소리 나는 틱 (재생 중 색칠)
       if (pc.trip){ if (curTrip!==b){ curTrip=b; groups.push([]); runs.push([]); } groups[groups.length-1].push(sn); }
       else if (sn.__ghost){ curTrip=-1; runs.push([]); }   // 숨긴 쉼표는 빔을 끊는다
       else { if (curTrip!==-1){ curTrip=-1; runs.push([]); } runs[runs.length-1].push(sn); }
@@ -878,10 +1653,10 @@ function systemLayout(lines, flats){
     const aboveL = Math.max(0, ...l.map(x => Math.max(x.above, x.stemAbove - 20))), belowL = Math.max(0, ...l.map(x => Math.max(x.below, x.stemBelow - 12)));
     const room = A.chords.length ? CHORD_ROOM : 0;              // 줄 맨 위 코드 이름 자리
     const yT = cursor + room + Math.max(0, aboveR + 34 - 40);  // 오선 맨 윗줄은 yT+40에 그려진다. 34는 기둥·빔·셋잇단 자리
-    const gap = Math.max(50, belowR + aboveL + 56);              // 오른손 맨 아랫줄 ~ 왼손 맨 윗줄
+    const gap = belowR + aboveL + (S.readable ? 36 : 56);              // 오른손 맨 아랫줄 ~ 왼손 맨 윗줄
     const yB = yT + 40 + gap;
     out.push({yT, yB, yC: cursor + 16});
-    cursor = yB + 80 + belowL + 30;
+    cursor = yB + 80 + belowL + (S.readable ? 20 : 30);
   }
   return {systems: out, height: cursor + 6};
 }
@@ -921,7 +1696,7 @@ function headOf(m, lineStart){
 function breakLines(meas, needs, usable, maxPer){
   const lines = []; let cur = [], used = 0;
   meas.forEach((m,k) => {
-    if (cur.length &&(used + needs[k] + headOf(m, false) > usable || cur.length >= maxPer)){ lines.push(cur); cur = []; used = 0; }
+    if (cur.length &&(used + needs[k] + headOf(m, false) > usable || cur.length >= maxPer || (S.readable && cur.length>=3 && used>usable*.66))){ lines.push(cur); cur = []; used = 0; }
     cur.push({m, need:needs[k]}); used += needs[k] + headOf(m, cur.length===1);
   });
   if (cur.length) lines.push(cur);
@@ -943,7 +1718,7 @@ function drawScore(box, W, meas, maxPer){
     const heads = line.map((e,k) => headOf(e.m, k===0));
     const sumNeed = line.reduce((s,e) => s+e.need, 0), free = usable - heads.reduce((s,h) => s+h, 0);
     let stretch = free/sumNeed;
-    if (sys===lines.length-1) stretch = Math.min(stretch, 1.4);  // 마디가 적은 마지막 줄은 너무 늘이지 않는다
+    if (sys===lines.length-1 && (!S.readable || line.length<3)) stretch = Math.min(stretch, 1.4);  // 마디가 적은 마지막 줄은 너무 늘이지 않는다
     let x = left;
     line.forEach((e,col) => {
       const w = heads[col] + e.need*stretch;
@@ -987,7 +1762,7 @@ function drawScore(box, W, meas, maxPer){
     const xAt = t => { const k = pts.findIndex(p => p.tick >= t), b = pts[k], a = k>0 ? pts[k-1] : {tick:m0, x:sT.getNoteStartX()};
       return b.tick===t || b.tick===a.tick ? b.x : a.x + (b.x-a.x)*(t-a.tick)/(b.tick-a.tick); };
     lineBeats.push({i, x0:sT.getX(), x1:sT.getX()+sT.getWidth(), xs:Array.from({length:A.M/TPB}, (_,b) => xAt(m0 + b*TPB))});
-    for (const c of cs){ const label = chordName(c, A.key); const px = Math.max(xAt(c.tick) - 2, chordEndX + 8);
+    for (const c of cs){ const label = chordName(c, A.key); const px = Math.max(xAt(c.tick) - 2, chordEndX + (S.readable?14:8));
       lineChords.push({label, px, c}); chordEndX = px + label.length*10.5; }   // 15px 글꼴 기준 글자 폭 어림 (PDF에서 더 넓게 찍혀 넉넉히)
     if (!lineEnd || !A.chords.length) return;
     const y = Math.max(yC, lineTop - 12);    // 줄 위 코드 자리보다 위로는 올리지 않는다
@@ -1017,13 +1792,14 @@ function drawScore(box, W, meas, maxPer){
     new VF.StaveConnector(sT,sB).setType(i===total-1 ? 'boldDoubleRight' : 'singleRight').setContext(ctx).draw();
     if (PLAIN && col===0 && i>0){ ctx.save(); ctx.setFont('Arial', 10); ctx.setFillStyle('#777777'); ctx.fillText(String(i+1), x, yT+28); ctx.restore(); }
     const {vR, vL, fmt} = buildMeasure(m, key, ts);   // 폭을 잴 때 쓴 것과 별개로 새로 만든다 (VexFlow 객체는 한 번만 배치할 수 있다)
+    onStave(vR, sT); onStave(vL, sB);
     fmt.format([...vR, ...vL].map(v => v.voice), Math.max(40, sT.getNoteEndX()-sx-14));
     vR.forEach(v => v.voice.draw(ctx,sT)); vL.forEach(v => v.voice.draw(ctx,sB));
     [...vR, ...vL].forEach(v => {
       v.beams.forEach(b => b.setContext(ctx).draw());
       v.tuplets.forEach(t => t.setContext(ctx).draw());
       v.ties.forEach(t => t.setContext(ctx).draw());
-      v.hits.forEach(({sn,c}) => { try { const bb=sn.getBoundingBox(); hits.push({x:bb.getX(), y:bb.getY(), w:bb.getW(), h:bb.getH(), c}); } catch(e){} });
+      v.hits.forEach(({sn,c,t0,t1}) => { try { const bb=sn.getBoundingBox(); hits.push({x:bb.getX(), y:bb.getY(), w:bb.getW(), h:bb.getH(), c, t0, t1, id:sn.getAttribute('id')}); } catch(e){} });
     });
     crossTies(i, vR, vL, col, lineEnd);
     try { chordMarks(i, vR, vL, sT, yC, col, lineEnd); } catch(e){ console.error(e); }
@@ -1031,21 +1807,34 @@ function drawScore(box, W, meas, maxPer){
   }
 }
 
+function scoreScale(){ return S.readable ? 1.08 : 1; }
 function renderScore(){
+  if(S.engrave && window.SMEngraver?.ready() && S.notes.some(visible)){
+    try{
+      const view=window.SMEngraver.draw($('#score'),musicXml(),A,byId,beatPos,TPB);
+      layout=view.layout;hitboxes=view.hits;chordHits=[];chordRows=[];lit=[];lastMeasure=-1;
+      return;
+    }catch(err){ console.warn(err);toast('Verovio 조판 실패 · 기본 악보로 표시합니다.'); }
+  }
   const host = $('#score');
   if (!VF){ host.innerHTML = '<p class="score-fail">악보 엔진(VexFlow)을 불러오지 못했습니다.</p>'; return; }
-  host.innerHTML = '';
+  host.innerHTML = ''; host.classList.remove('vrscore');
   const box = document.createElement('div'); host.appendChild(box);
-  const out = drawScore(box, Math.max(300, host.clientWidth), A.measures);
+  const scale=scoreScale();
+  const out = drawScore(box, Math.max(300, Math.floor(host.clientWidth/scale)), A.measures,S.readable?4:undefined);
+  box.style.position='relative'; box.style.zoom=scale;
   layout = out.lay; hitboxes = out.hits; chordHits = out.chordHits; chordRows = out.chordRows;
+  hitboxes.forEach(h => { h.el = h.id && box.querySelector('#vf-' + CSS.escape(h.id)); });
+  lit = [];
   layout.forEach(L => {
     const d = document.createElement('div'); d.className='mbox';
     d.style.cssText = `left:${L.x}px;top:${L.y}px;width:${L.w}px;height:${L.h}px`;
-    d.innerHTML = `<span class="mnum">${L.i+1}</span>`; host.appendChild(d); L.el = d;
+    d.innerHTML = `<span class="mnum">${L.i+1}</span>`; box.appendChild(d); L.el = d;
   });
   lastMeasure = -1;
 }
 let scoreTimer = 0;
+if(window.SMEngraver)window.SMEngraver.onReady=()=>{if(A && S.engrave)scheduleScore();};
 function scheduleScore(){
   clearTimeout(scoreTimer);
   scoreTimer = setTimeout(() => { try { renderScore(); } catch(e){ console.error(e); } }, A && A.measures.length>40 ? 150 : 50);
@@ -1056,16 +1845,16 @@ function scheduleScore(){
 const CHORD_FONT = 'Segoe UI Symbol';               // ♭·♯가 모두 들어 있는 글꼴 (PDF에서도 같은 글꼴을 쓴다)
 const PAGE_H = 1100, FIRST_PAGE_H = 1040;
 function printPages(){
-  const host=$('#printHost'), W=760, maxPer=4, all=A.measures, pages=[];
+  const host=$('#printHost'), W=S.readable?1100:760, maxPer=S.readable?3:4, all=A.measures, pages=[];
   PLAIN = true;
   try {
     // 줄 나누기를 먼저 정하고, 줄을 하나씩 더해 가며 쪽에 들어가는 만큼만 담는다
     const lines = breakLines(all, measureNeeds(all, A.key, S.ts), W-40, maxPer).map(line => line.map(e => e.m));
     let start = 0;
     while (start < lines.length){
-      const limit = pages.length ? PAGE_H : FIRST_PAGE_H;
+      const limit = (pages.length ? PAGE_H : FIRST_PAGE_H)*W/760;
       let n = 1;
-      while (start+n < lines.length && systemLayout(lines.slice(start, start+n+1), A.key.flats).height <= limit) n++;
+      while ((!S.readable || n<5) && start+n < lines.length && systemLayout(lines.slice(start, start+n+1), A.key.flats).height <= limit) n++;
       host.innerHTML=''; const box=document.createElement('div'); host.appendChild(box);
       drawScore(box, W, lines.slice(start, start+n).flat(), maxPer);
       pages.push(new XMLSerializer().serializeToString(box.querySelector('svg')));
@@ -1080,26 +1869,93 @@ function xmlPitch(p, flats){
   const name=(flats?VFL:VSH)[p%12], alter = name.length>1 ? (name[1]==='#'?1:-1) : 0;
   return `<pitch><step>${name[0].toUpperCase()}</step>${alter?`<alter>${alter}</alter>`:''}<octave>${Math.floor(p/12)-1}</octave></pitch>`;
 }
-function partXml(items, trip, staff, voice, flats, ghost=false, change=null){
+// MusicXML pitch/alter encodes sound. Verovio also needs the written accidental.
+// Merge voices chronologically within each staff, resetting at every barline.
+// In a neutral key use flat sevenths/thirds; keep raised fourths sharp.
+function flatFor(p,flats,chord){
+  if(!S.readable || S.key!=='auto')return flats;
+  const pc=p%12;
+  if(![1,3,6,8,10].includes(pc))return flats;
+  // Spell a chromatic third from the other keys in the same voicing.
+  const pcs=new Set(Array.from(chord.byP.keys(),k=>k%12));
+  if(pcs.has((pc+8)%12) && pcs.has((pc+3)%12) && ![1,3,6,8,10].includes((pc+8)%12))return false;
+  if(pcs.has((pc+9)%12) && pcs.has((pc+4)%12) && ![1,3,6,8,10].includes((pc+9)%12))return true;
+  if(A.key.id==='C')return pc!==6;
+  return flats;
+}
+function writtenSigns(staff,flats,fifths){
+  const order=(fifths<0?'BEADGCF':'FCGDAEB').slice(0,Math.abs(fifths));
+  const state=new Map(), signs=new Map(), events=[];
+  for(const v of staff.voices) for(const it of v.items){
+    if(!it.c || it.cont || it.s!==it.c.start)continue;
+    for(const g of gracesOf(it.c))
+      events.push({tick:it.s,order:g.t,id:g.id,p:g.p,flat:flatFor(g.p,flats,it.c)||graceRaises(g.p,it.c)});
+    for(const [p,id] of it.c.byP)
+      events.push({tick:it.s,order:Infinity,id,p,flat:flatFor(p,flats,it.c)});
+  }
+  events.sort((a,b)=>a.tick-b.tick || a.order-b.order);
+  for(const n of events){
+    const name=(n.flat?VFL:VSH)[n.p%12], letter=name[0].toUpperCase();
+    const key=letter+Math.floor(n.p/12);
+    const alter=name.length===1?0:name[1]==='#'?1:-1;
+    const before=state.get(key)??(order.includes(letter)?Math.sign(fifths):0);
+    if(before!==alter) signs.set(n.id,'<accidental>'+['flat','natural','sharp'][alter+1]+'</accidental>');
+    state.set(key,alter);
+  }
+  return signs;
+}
+function graceRaises(p,c){return !(S.readable && S.key==='auto' && A.key.id==="C" && p%12===6) && c.byP.has(p+1) && [1,3,6,8,10].includes(p%12);}
+function partXml(items, trip, staff, voice, flats, signs, ghost=false, change=null){
   let out='', tieOpen=false, clefDone=false;
+  const parts=items.flatMap(it=>{
+    let tick=it.s;
+    return pieces(it,trip).map(pc=>{
+      const depth=it.c?({'8':1,'16':2,'32':3}[pc.d.replace('d','')]||0):0;
+      const a={tick,depth,trip:pc.trip};tick+=pc.ticks;return a;
+    });
+  });
+  let index=0;
+  function beamAt(i){
+    const p=parts[i], neighbor=j=>parts[j] && Math.floor(parts[j].tick/TPB)===Math.floor(p.tick/TPB)?parts[j].depth:0;
+    const l=neighbor(i-1),r=neighbor(i+1);
+    if(!l && !r)return '';
+    let beams='';
+    for(let b=1;b<=p.depth;b++){
+      const v=l>=b?(r>=b?'continue':'end'):(r>=b?'begin':l?'backward hook':'forward hook');
+      beams+='<beam number="'+b+'">'+v+'</beam>';
+    }
+    return beams;
+  }
   for (const it of items){
     if (change && !clefDone && it.s >= change.tick){ out += `<attributes>${clefXml(staff, change.clef)}</attributes>`; clefDone = true; }
     const ps = pieces(it, trip);
     ps.forEach((pc,k) => {
+      const ix=index++,beams=beamAt(ix);
+      const same=j=>parts[j]?.trip && Math.floor(parts[j].tick/TPB)===Math.floor(parts[ix].tick/TPB);
+      const tuplet=pc.trip?((same(ix-1)?'':'<tuplet type="start" bracket="yes"/>')+(same(ix+1)?'':'<tuplet type="stop"/>')):'';
+      const tupleMarks=tuplet?'<notations>'+tuplet+'</notations>':'';
       const base = pc.d.replace('d',''), dot = pc.d.includes('d') ? '<dot/>' : '';
       const tm = pc.trip ? '<time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>' : '';
       const tail = `<voice>${voice}</voice><type>${XTYPE[base]}</type>${dot}`;
-      if (!it.c){ out += `<note${ghost||it.ghost?' print-object="no"':''}><rest/><duration>${pc.ticks}</duration>${tail}${tm}<staff>${staff}</staff></note>`; tieOpen=false; return; }
-      if (k===0 && it.s===it.c.start){
-        const gs = gracesOf(it.c);
-        gs.forEach(g => { out += `<note><grace${gs.length===1?' slash="yes"':''}/>${xmlPitch(g.p,flats)}<voice>${voice}</voice><type>${gs.length===1?'eighth':'16th'}</type><staff>${staff}</staff></note>`; });
+      if (!it.c){ out += `<note${ghost||it.ghost?' print-object="no"':''}><rest/><duration>${pc.ticks}</duration>${tail}${tm}<staff>${staff}</staff>${tupleMarks}</note>`; tieOpen=false; return; }
+      const gs=k===0 && it.s===it.c.start?gracesOf(it.c):[];
+      const raises=p=>graceRaises(p,it.c);
+      if (gs.length){
+        const clusters=graceGroups(gs);
+        for (const [gi,notes] of clusters.entries()) notes.forEach((g,i)=>{
+          out += `<note id="smn${g.id}g"><grace${clusters.length===1?' slash="yes"':''}/>${i?'<chord/>':''}${xmlPitch(g.p,raises(g.p)||flatFor(g.p,flats,it.c))}<voice>${voice}</voice><type>${clusters.length===1?'eighth':'16th'}</type>${signs.get(g.id)||''}<staff>${staff}</staff>${!gi&&!i?'<notations><slur type="start" number="'+voice+'"/></notations>':''}</note>`;
+        });
       }
       const stop = tieOpen || (k===0 && !!it.cont), start = k<ps.length-1 || it.tie;
       const ties = (stop?'<tie type="stop"/>':'') + (start?'<tie type="start"/>':'');
       const arp = k===0 && it.s===it.c.start && it.c.roll ? '<arpeggiate/>' : '';
-      const tied = (stop||start||arp) ? `<notations>${stop?'<tied type="stop"/>':''}${start?'<tied type="start"/>':''}${arp}</notations>` : '';
+      const articulation=it.c.shortMark && !stop?'<articulations><staccatissimo/></articulations>':'';
+      const tied = (stop||start||arp||articulation) ? `<notations>${stop?'<tied type="stop"/>':''}${start?'<tied type="start"/>':''}${arp}${articulation}</notations>` : '';
       [...it.c.byP.keys()].sort((a,b)=>a-b).forEach((p,i) => {
-        out += `<note>${i?'<chord/>':''}${xmlPitch(p,flats)}<duration>${pc.ticks}</duration>${ties}${tail}${tm}<staff>${staff}</staff>${tied}</note>`;
+        const acc=stop?'':signs.get(it.c.byP.get(p))||'';
+        const slur='<slur type="stop" number="'+voice+'"/>';
+        const marks=gs.length&&!i?(tied?tied.replace('</notations>',slur+'</notations>'):'<notations>'+slur+'</notations>'):tied;
+        out += `<note id="smn${it.c.byP.get(p)}t${it.s}p${k}">${i?'<chord/>':''}${xmlPitch(p,flatFor(p,flats,it.c))}<duration>${pc.ticks}</duration>${ties}${tail}${acc}${tm}<staff>${staff}</staff>${i?'':beams}${i||!tuplet?marks:marks?marks.replace('</notations>',tuplet+'</notations>'):tupleMarks}</note>`;
       });
       tieOpen = start;
     });
@@ -1110,20 +1966,24 @@ function partXml(items, trip, staff, voice, flats, ghost=false, change=null){
 const XKIND = {'':'major', m:'minor', '7':'dominant', M7:'major-seventh', m7:'minor-seventh', 'm7♭5':'half-diminished', dim7:'diminished-seventh',
   dim:'diminished', aug:'augmented', sus4:'suspended-fourth', '7sus4':'suspended-fourth', '6':'major-sixth', m6:'minor-sixth'};
 function harmonyXml(i, key){
-  const m0 = i*A.M, N = chordSpell(key);
+  const m0 = i*A.M+(i===0?leadTicks:0), N = chordSpell(key);
   const step = (name, tag) => `<${tag}-step>${name[0]}</${tag}-step>${name.length>1 ? `<${tag}-alter>${name[1]==='♯'?1:-1}</${tag}-alter>` : ''}`;
-  return A.chords.filter(c => c.tick>=m0 && c.tick<m0+A.M && c.root!==null).map(c => {
+  return A.chords.filter(c => c.tick>=m0 && c.tick<(i+1)*A.M && c.root!==null).map(c => {
     const lab = c.label && c.label.match(/^([A-G][♭♯]?)(.*?)(?:\/([A-G][♭♯]?))?$/);   // 사용자가 적은 이름은 적은 철자 그대로
-    const rootN = lab ? lab[1] : N[c.root], bassN = lab ? lab[3] : c.bass!==null && c.bass!==c.root ? bassSpell(c.root, c.bass, N) : null;
+    const raised=c.kind.startsWith('dim') && A.chords.some(d=>d.tick>c.tick && d.tick<=c.tick+TPB*2 && d.root===(c.root+1)%12);
+    const rootN = lab ? lab[1] : raised?SH[c.root]:N[c.root], bassN = lab ? lab[3] : c.bass!==null && c.bass!==c.root ? bassSpell(c.root, c.bass, N) : null;
     const deg = c.kind==='7sus4' ? '<degree><degree-value>7</degree-value><degree-alter>-1</degree-alter><degree-type>add</degree-type></degree>' : '';
-    return `<harmony><root>${step(rootN,'root')}</root><kind text="${xmlEsc(lab ? lab[2] : c.kind)}">${XKIND[c.kind]}</kind>${bassN ? `<bass>${step(bassN,'bass')}</bass>` : ''}${deg}${c.tick>m0 ? `<offset>${c.tick-m0}</offset>` : ''}</harmony>`;
+    return `<harmony id="smh${c.tick}"><root>${step(rootN,'root')}</root><kind text="${xmlEsc(lab ? lab[2] : c.kind==='7sus4'?'sus4':c.kind)}">${XKIND[c.kind]}</kind>${bassN ? `<bass>${step(bassN,'bass')}</bass>` : ''}${deg}${c.tick>m0 ? `<offset>${c.tick-m0}</offset>` : ''}</harmony>`;
   }).join('');
 }
 const clefXml = (num, clef) => clef==='treble' ? `<clef number="${num}"><sign>G</sign><line>2</line></clef>` : `<clef number="${num}"><sign>F</sign><line>4</line></clef>`;
 /* 한 보표의 성부들 (오른손 1·2, 왼손 5·6번 성부) */
 function staffXml(m, h, staff, flats){
-  return m[h].voices.map((v,idx) => (idx ? `<backup><duration>${A.M}</duration></backup>` : '')
-    + partXml(v.items, A.trip[h], staff, (staff===1 ? 1 : 5)+idx, flats, v.ghost, idx===0 ? m[h].change : null)).join('');
+  const signs=writtenSigns(m[h],flats,FIFTHS[A.key.id]);
+  const cut=m.index===0?leadTicks:0;
+  const trimmed=items=>cut?items.filter(it=>it.e>cut).map(it=>({...it,s:Math.max(it.s,cut)})):items;
+  return m[h].voices.map((v,idx) => (idx ? `<backup><duration>${A.M-cut}</duration></backup>` : '')
+    + partXml(trimmed(v.items), A.trip[h], staff, (staff===1 ? 1 : 5)+idx, flats, signs, v.ghost, idx===0 ? m[h].change : null)).join('');
 }
 function musicXml(){
   const [beats, type] = S.ts.split('/'), key = A.key, last = A.measures.length-1;
@@ -1134,7 +1994,8 @@ function musicXml(){
     if (prev && (prev.R.endClef!==m.R.clef || prev.L.endClef!==m.L.clef))
       attrs += `<attributes>${prev.R.endClef!==m.R.clef ? clefXml(1,m.R.clef) : ''}${prev.L.endClef!==m.L.clef ? clefXml(2,m.L.clef) : ''}</attributes>`;
     const end = i===last ? '<barline location="right"><bar-style>light-heavy</bar-style></barline>' : '';
-    return `<measure number="${i+1}">${attrs}${harmonyXml(i, key)}${staffXml(m,'R',1,key.flats)}<backup><duration>${A.M}</duration></backup>${staffXml(m,'L',2,key.flats)}${end}</measure>`;
+    const cut=i===0?leadTicks:0;
+    return `<measure id="smbar${i}" number="${i+(leadTicks?0:1)}"${cut?' implicit="yes"':''}>${i && S.engrave && i%3===0?'<print new-system="yes"/>':''}${attrs}${harmonyXml(i, key)}${staffXml(m,'R',1,key.flats)}<backup><duration>${A.M-cut}</duration></backup>${staffXml(m,'L',2,key.flats)}${end}</measure>`;
   }).join('\n');
   return `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 4.0 Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">
@@ -1189,7 +2050,7 @@ function drawRoll(){
     const t=BEATS[k]; if (t < t0-1) continue; if (t > t1+1) break;
     const x=t*pps, bar=k%bm===0;
     if (k>0){ ctx.fillStyle = bar ? C.gridStrong : C.grid; ctx.fillRect(Math.round(x), ROLL.ruler, 1, H-ROLL.ruler-ROLL.pedal); }
-    if (bar){ ctx.fillStyle=C.muted; ctx.fillText(String(k/bm+1), x+4, ROLL.ruler-6); ctx.fillStyle=C.gridStrong; ctx.fillRect(Math.round(x), ROLL.ruler-8, 1, 8); }
+    if (bar && t>=0){ ctx.fillStyle=C.muted; ctx.fillText(String(k/bm+(leadTicks?0:1)), x+4, ROLL.ruler-6); ctx.fillStyle=C.gridStrong; ctx.fillRect(Math.round(x), ROLL.ruler-8, 1, 8); }
   }
   // 첫 박 깃발
   const ox = S.offset*pps;
@@ -1284,7 +2145,7 @@ function audioCtx(){
 let volTimer=0;
 function setVolume(v, save=true){
   volume = clamp(v, 0, 2);
-  media().volume = Math.min(1, volume);
+  media().volume = Math.min(1, volume); $('#shiftAudio').volume = Math.min(1, volume);
   if (out) out.gain.setTargetAtTime(volume, actx.currentTime, 0.02);
   $('#vol').value = Math.round(volume*100); $('#volVal').textContent = Math.round(volume*100)+'%';
   if (save && API && API.set_pref){ clearTimeout(volTimer); volTimer=setTimeout(() => API.set_pref('volume', volume), 400); }
@@ -1354,17 +2215,17 @@ function stopClicks(){ if (clickBus){ const b=clickBus; b.gain.setTargetAtTime(0
 function advanceClicks(){
   if (!clickBus) return;
   const t=now(), hz=t+0.25, bm=BPMEAS[S.ts];
-  for (let k=0; k<BEATS.length; k++){ const b=BEATS[k]; if (b < clickTo) continue; if (b >= hz) break; click(actx.currentTime+Math.max(0,b-t)/rate, k%bm===0); }
+  for (let k=0; k<BEATS.length; k++){ const b=BEATS[k]; if (b < clickTo || b<0) continue; if (b >= hz) break; click(actx.currentTime+Math.max(0,b-t)/rate, k%bm===0); }
   clickTo = hz;
 }
 function setClick(on){
   clickOn=on; $('#clickBtn').setAttribute('aria-pressed', on);
   if (playing){ on ? startClicks() : stopClicks(); }
 }
-function play(){ const m=media(); m.muted = S.source==='res'; const pr=m.play(); if (pr) pr.catch(()=>{}); playing=true; if (S.source==='res') startSynth(); if (clickOn) startClicks(); setPlayIcon(); }
-function pause(){ media().pause(); playing=false; stopSynth(); stopClicks(); setPlayIcon(); }
+function play(){ const m=media(); m.muted = S.source==='res'; const pr=m.play(); if (pr) pr.catch(()=>{}); playing=true; syncShift(true); if (S.source==='res') startSynth(); if (clickOn) startClicks(); setPlayIcon(); }
+function pause(){ media().pause(); playing=false; syncShift(); stopSynth(); stopClicks(); setPlayIcon(); dirty=true; }
 function togglePlay(){ playing ? pause() : play(); }
-function seek(t){ media().currentTime = clamp(t, 0, totalSec()); if (synthOn){ stopSynth(); startSynth(); } if (clickBus){ stopClicks(); startClicks(); } dirty=true; }
+function seek(t){ media().currentTime = clamp(t, 0, totalSec()); syncShift(true); if (synthOn){ stopSynth(); startSynth(); } if (clickBus){ stopClicks(); startClicks(); } dirty=true; }
 function advanceSynth(){
   if (!synthOn) return;
   const t=now(), hz=t+0.25;
@@ -1375,14 +2236,54 @@ function setSource(s){
   const was=S.source; S.source=s; $('#srcRaw').setAttribute('aria-pressed', s==='raw'); $('#srcRes').setAttribute('aria-pressed', s==='res');
   if (s==='raw') setHearHand('both');   // 원본 소리는 손을 나눌 수 없다
   if (playing && s!==was){ media().muted = s==='res'; s==='res' ? startSynth() : stopSynth(); }
+  syncShift(true);
 }
 /* 재생 속도: 영상(원본 소리, 음높이는 그대로)을 느리게 하고, 인식 결과·박 소리는 영상 시간 간격을 속도로 나눠 예약한다 */
 let rate=1;
 function setRate(r){
   rate=r; const m=media(); m.defaultPlaybackRate=r; m.playbackRate=r; m.preservesPitch=true;   // default도 바꿔 두면 영상을 바꿔도 유지된다
+  const a=$('#shiftAudio'); a.defaultPlaybackRate=r; a.playbackRate=r; a.preservesPitch=true; syncShift(true);
   $('#rate').value=String(r);
   if (synthOn){ stopSynth(); startSynth(); } if (clickBus){ stopClicks(); startClicks(); }   // 이미 예약한 소리를 새 속도로 다시
 }
+/* 조옮김한 원본 소리: 영상 소리를 끄고, 옮긴 소리 파일(#shiftAudio)을 영상 시간에 맞춰 함께 재생한다 */
+let shiftReady=false, shiftJob=0;
+function syncShift(force=false){
+  const m=media(), a=$('#shiftAudio'), on = shiftReady && !!S.shift && S.source==='raw';
+  m.muted = S.source==='res' || (shiftReady && !!S.shift);
+  if (!on || !playing || m.paused){ if (!a.paused) a.pause(); if (on && force) a.currentTime = m.currentTime; return; }
+  if (force || Math.abs(a.currentTime - m.currentTime) > 0.12) a.currentTime = m.currentTime;   // 조금씩 어긋나면 맞춘다
+  if (a.paused){ const pr=a.play(); if (pr) pr.catch(()=>{}); }
+}
+async function updateShiftAudio(){
+  const a=$('#shiftAudio'), want=S.shift|0, tag=`${S.path}|${want}`, job=++shiftJob;
+  if (a.dataset.tag===tag && (shiftReady || !want)){ syncShift(true); return; }
+  shiftReady=false; a.pause(); a.removeAttribute('src'); a.load(); a.dataset.tag=tag; syncShift();
+  if (!want || !S.path) return;
+  toast('원본 소리도 바꾼 조로 옮기는 중입니다… (곡 길이에 따라 몇 초~수십 초)');
+  let r=null; try { r = await API.pitch_shift(S.path, want); } catch(e){}
+  if (job!==shiftJob) return;   // 그사이 조를 다시 바꿨다
+  if (!r || !r.media){ a.dataset.tag=''; toast('원본 소리의 음높이를 바꾸지 못했습니다. 원본 소리는 원래 높이로 들립니다.'); return; }
+  a.src=r.media; a.defaultPlaybackRate=rate; a.playbackRate=rate; a.preservesPitch=true; a.volume=Math.min(1, volume);
+  shiftReady=true; syncShift(true); toast('이제 원본 소리도 바꾼 조로 들립니다.');
+}
+function transposeTo(shift){
+  const d = shift - S.shift; if (!d) return;
+  pushHist();
+  const key = keyOfPc(A.orig.pc + shift), N = chordSpell(key);
+  S.notes.forEach(n => n.p += d); S.split += d;
+  S.chordFix = (S.chordFix || []).map(f => ({...f, name: transposeChord(f.name, d, N)}));
+  S.shift = shift; fitRoll(); update(); updateShiftAudio();
+  toast(`${majorName(key)}로 옮겼습니다 (${shift>0?'+':''}${shift}반음). Ctrl+Z로 되돌릴 수 있습니다.`);
+}
+// 사용자가 적은 코드 이름을 d반음 옮긴다 (근음·베이스 철자는 바뀐 조에 맞추고, 나머지는 적은 그대로)
+function transposeChord(name, d, N){
+  const c = name ? parseChord(name) : null; if (!c) return name;
+  const m = String(name).trim().match(/^([A-Ga-g])([b♭#♯]?)([^/]*?)\s*(?:\/\s*([A-Ga-g])([b♭#♯]?))?$/);
+  const root = (c.root + d + 120) % 12;
+  return N[root] + m[3].trim() + (c.bass!==null ? '/' + bassSpell(root, (c.bass + d + 120) % 12, N) : '');
+}
+
 /* 인식 결과를 한 손만 들어 보기 ('both' | 'R' | 'L'). 한 손을 고르면 인식 결과 재생으로 바꾼다 */
 let hearHand='both';
 function setHearHand(h){
@@ -1395,10 +2296,10 @@ function setPlayIcon(){ $('#playIcon').innerHTML = playing ? '<path d="M3.5 2.5h
 
 /* ---------- 되돌리기, 자동 저장 ---------- */
 const hist = [];
-function pushHist(){ hist.push(JSON.stringify({notes:S.notes, split:S.split, offset:S.offset, chordFix:S.chordFix})); if (hist.length>100) hist.shift(); $('#undo').disabled=false; }
+function pushHist(){ hist.push(JSON.stringify({notes:S.notes, split:S.split, barAnchor:S.barAnchor, offset:S.offset, chordFix:S.chordFix, shift:S.shift})); if (hist.length>100) hist.shift(); $('#undo').disabled=false; }
 function undo(){ const s=hist.pop(); if (!s) return; const o=JSON.parse(s);
-  S.notes=o.notes; S.split=o.split; S.offset=o.offset; S.chordFix=o.chordFix || []; if (!byId(S.sel)) S.sel=null;
-  $('#undo').disabled=!hist.length; update(); toast('되돌렸습니다'); }
+  S.notes=o.notes; S.split=o.split; S.offset=o.offset; S.barAnchor=o.barAnchor??null; S.chordFix=o.chordFix || []; S.shift=o.shift || 0; if (!byId(S.sel)) S.sel=null;
+  $('#undo').disabled=!hist.length; fitRoll(); update(); updateShiftAudio(); toast('되돌렸습니다'); }
 let saveTimer=0;
 function saveNow(){
   clearTimeout(saveTimer);
@@ -1417,7 +2318,7 @@ const fixAt = k => (S.chordFix || []).find(f => Math.round(beatPos(f.t)) === k);
 function openChordPop(k, cx, cy){
   CP = k;
   const bm = BPMEAS[S.ts], cur = A.chords.find(c => c.tick === k*TPB), curName = cur ? chordName(cur, A.key) : '';
-  $('#cpTitle').textContent = `${Math.floor(k/bm)+1}마디 ${k%bm+1}박 코드`;
+  $('#cpTitle').textContent = `${Math.floor(k/bm)+(leadTicks?0:1)}마디 ${k%bm+1}박 코드`;
   const cands = chordChoices(k);
   $('#cpCands').innerHTML = cands.length
     ? cands.map(n => `<button type="button" class="btn${n===curName ? ' on' : ''}" data-n="${xmlEsc(n)}">${xmlEsc(n)}</button>`).join('')
@@ -1485,7 +2386,7 @@ function renderInspector(){
   const el=$('#inspector'), n=byId(S.sel);
   if (!n){ el.innerHTML='<p class="insp-empty">음표를 클릭하면 여기서 음높이, 손, 삭제를 고칠 수 있습니다. 주황 테두리는 AI가 확신하지 못한 음입니다.</p>'; return; }
   const flats=A.key.flats, h=handOf(n), b=beatPos(n.t), bm=BPMEAS[S.ts];
-  const where = b<-0.25 ? '첫 박 전' : `${Math.floor(Math.max(0,b)/bm)+1}마디 ${Math.floor(Math.max(0,b)%bm)+1}박`;
+  const where = b<-0.25 ? '첫 박 전' : `${Math.floor(Math.max(0,b)/bm)+(leadTicks?0:1)}마디 ${Math.floor(Math.max(0,b)%bm)+1}박`;
   const conf=Math.round(n.c*100), rev=needsReview(n);
   el.innerHTML = `
     <div class="insp-id">
@@ -1516,14 +2417,21 @@ function renderInspector(){
 function syncControls(){
   $('#bpm').value=S.bpm; $('#bpmNum').value=S.bpm; $('#ts').value=S.ts; $('#grid').value=String(S.grid);
   $('#trip').checked=S.triplet; $('#trip').disabled=S.grid===12; $('#noteLen').value=S.noteLen; $('#fill').value=S.fill;
-  $('#graces').checked=S.graces; $('#arpeggio').checked=S.arpeggio; $('#voices').checked=S.voices; $('#chords').checked=S.chords; $('#handMode').value=S.handMode; $('#minVel').value=S.minVel; $('#follow').checked=S.follow;
+  $('#jazzReading').checked=S.jazzReading; $('#readable').checked=S.readable; $('#graces').checked=S.graces; $('#arpeggio').checked=S.arpeggio; $('#voices').checked=S.voices; $('#chords').checked=S.chords; $('#handMode').value=S.handMode; $('#minVel').value=S.minVel; $('#follow').checked=S.follow;
   $('#minConf').value=Math.round(S.minConf*100); $('#bpmAuto').textContent=`자동 추정값 ${S.autoBpm}로`;
 }
 function renderInfo(){
+  $('#jazzReading').disabled=!S.readable || !keyLen() || S.ts!=='4/4' || gridTicks()!==T16;
   $('#offsetVal').textContent = S.offset.toFixed(2)+'초';
+  $('#engrave').checked=S.engrave;
+  $('#barInfo').textContent=(S.barAnchor==null?'자동':'직접 지정')+' · '+(leadTicks?(BPMEAS[S.ts]-leadTicks/TPB)+'박 못갖춘마디':'정박 시작');
   const sel=$('#key');
   sel.innerHTML=[`<option value="auto">자동 (${A.auto.name})</option>`].concat(KEYS.map(k => `<option value="${k.id}">${keyLabel(k)}</option>`)).join('');
   sel.value=S.key;
+  const to=$('#toKey');
+  to.innerHTML=KEYS.map(k => { const d=nearShift(k.pc - A.orig.pc);
+    return `<option value="${k.id}">${keyLabel(k)}${d ? ` (${d>0?'+':''}${d}반음)` : ' (원래 조)'}</option>`; }).join('');
+  to.value=A.key.id;
   $('#minVelInfo').textContent = `세기 ${S.minVel} 미만 ${S.notes.filter(n => !visible(n)).length}개 숨김`;
   $('#minConfInfo').textContent = `${Math.round(S.minConf*100)}% 미만`;
   if (S.handMode==='auto') $('#handHint').textContent =
@@ -1536,7 +2444,7 @@ function renderInfo(){
   const L=reviewList(), pill=$('#reviewCount');
   pill.className = 'pill ' + (L.length ? 'warn' : 'ok'); pill.textContent = L.length ? `확인 필요 ${L.length}개` : '모두 확인함';
   $('#prevRev').disabled = $('#nextRev').disabled = !L.length;
-  const keyName = S.key==='auto' ? A.auto.name : majorName(A.key);
+  const keyName = S.key==='auto' ? (A.key.flats?FL:SH)[(A.auto.pc+S.shift+12)%12] + (A.auto.minor?'단조':'장조') : majorName(A.key);
   $('#scoreMeta').textContent = `${A.measures.length}마디 · ${keyName} · ${S.ts} · ♩≈${avgTempo()}${S.follow?' (템포 따라감)':''}`;
 }
 function update(){ compute(); renderInfo(); renderInspector(); scheduleScore(); saveSoon(); dirty=true; }
@@ -1554,8 +2462,15 @@ function bindControls(){
     else $('#tapInfo').textContent=`탭 ${taps.length}번… 박자에 맞춰 계속 누르세요`;
   });
   $('#follow').addEventListener('change', e => { S.follow=e.target.checked; update(); });
+  $('#engrave').addEventListener('change',e=>{S.engrave=e.target.checked;update();});
+  $('#markBar').addEventListener('click',()=>{
+    const n=byId(S.sel); if(!n){toast('먼저 첫 박으로 쓸 음을 클릭하세요.');return;}
+    pushHist(); S.barAnchor=n.t; update();
+  });
+  $('#autoBar').addEventListener('click',()=>{pushHist();S.barAnchor=null;update();});
   $('#ts').addEventListener('change', e => { S.ts=e.target.value; update(); });
   $('#key').addEventListener('change', e => { S.key=e.target.value; update(); });
+  $('#toKey').addEventListener('change', e => { const k=KEYS.find(x => x.id===e.target.value); if (k) transposeTo(nearShift(k.pc - A.orig.pc)); });
   $('#grid').addEventListener('change', e => { S.grid=+e.target.value; syncControls(); update(); });
   $('#trip').addEventListener('change', e => { S.triplet=e.target.checked; update(); });
   $('#noteLen').addEventListener('change', e => { S.noteLen=e.target.value; update(); });
@@ -1563,6 +2478,8 @@ function bindControls(){
   $('#graces').addEventListener('change', e => { S.graces=e.target.checked; update(); });
   $('#arpeggio').addEventListener('change', e => { S.arpeggio=e.target.checked; update(); });
   $('#chords').addEventListener('change', e => { S.chords=e.target.checked; update(); });
+  $('#jazzReading').addEventListener('change',e=>{S.jazzReading=e.target.checked;update();});
+  $('#readable').addEventListener('change', e => { S.readable=e.target.checked; update(); });
   $('#voices').addEventListener('change', e => { S.voices=e.target.checked; update(); });
   $('#handMode').addEventListener('change', e => { S.handMode=e.target.value; syncControls(); update(); });
   $('#minVel').addEventListener('input', e => { S.minVel=+e.target.value; update(); });
@@ -1593,12 +2510,15 @@ function bindControls(){
   });
   $('#exportPdf').addEventListener('click', async () => {
     toast('PDF를 만드는 중입니다…');
-    const path = await API.save_pdf(printPages(), baseName(), baseName()+'.pdf');
+    let pages;try{ pages=S.engrave && window.SMEngraver?.ready()?await window.SMEngraver.pdf(musicXml()):printPages();
+    }catch(e){console.error(e);toast('Verovio PDF 실패 · 기본 조판을 사용합니다.');pages=printPages();}
+    const path = await API.save_pdf(pages, baseName(), baseName()+'.pdf');
     if (path){ toast('PDF로 저장했습니다: '+path); API.reveal(path); }
   });
   const m = media();
-  m.addEventListener('pause', () => { if (playing){ playing=false; stopSynth(); setPlayIcon(); } });
-  m.addEventListener('seeked', () => { if (synthOn){ schedTo=now(); } dirty=true; });
+  m.addEventListener('pause', () => { if (playing){ playing=false; stopSynth(); setPlayIcon(); } syncShift(); dirty=true; });
+  m.addEventListener('seeked', () => { if (synthOn){ schedTo=now(); } syncShift(true); dirty=true; });
+  m.addEventListener('playing', () => syncShift(true));   // 버퍼링 뒤 다시 시작할 때
   m.addEventListener('error', async () => {
     if (!S.isVideo || m.dataset.proxy) return;
     m.dataset.proxy='1'; toast('이 영상 형식은 바로 재생되지 않아 재생용으로 변환하고 있습니다…');
@@ -1648,7 +2568,21 @@ function bindRoll(){
   sc.addEventListener('scroll', () => dirty=true);
 
   $('#score').addEventListener('click', e => {
-    const r=$('#score').getBoundingClientRect(), x=e.clientX-r.left, y=e.clientY-r.top;
+    if($('#score').classList.contains('vrscore')){
+      const item=e.target.closest('[id^="smn"],[data-chordtick],.measure');
+      if(!item)return;
+      if(item.id.startsWith('smn')) select(+item.id.match(/^smn(\d+)/)[1],{scroll:true,seek:true,sound:true});
+      else if(item.dataset.chordtick!=null) openChordPop(+item.dataset.chordtick/TPB,e.clientX,e.clientY);
+      else if(item.dataset.index!=null){
+        const i=+item.dataset.index;
+        if(S.chords && e.shiftKey){
+          const r=item.getBoundingClientRect(),bm=BPMEAS[S.ts];
+          openChordPop(i*bm+clamp(Math.floor((e.clientX-r.left)*bm/r.width),0,bm-1),e.clientX,e.clientY);
+        }else seek(Math.max(0,timeAt(i*BPMEAS[S.ts])));
+      }
+      return;
+    }
+    const r=$('#score').getBoundingClientRect(), x=(e.clientX-r.left)/scoreScale(), y=(e.clientY-r.top)/scoreScale();
     if (S.chords){   // 코드 이름이나 코드 줄의 빈 박을 누르면 코드 고치기
       const ch=chordHits.find(b => x>=b.x-3 && x<=b.x+b.w+3 && y>=b.y-3 && y<=b.y+b.h+3);
       if (ch){ openChordPop(ch.tick/TPB, e.clientX, e.clientY); return; }
@@ -1895,7 +2829,7 @@ window.onEngine = (kind, data) => {
     setStep('score'); $('#barFill').style.width='100%';
     setTimeout(() => {
       startEditor(data, null);
-      if (RERUN){ Object.assign(S, RERUN); RERUN = null; syncControls(); update(); }
+      if (RERUN){ Object.assign(S, RERUN); RERUN = null; if (S.shift){ S.notes.forEach(n => n.p += S.shift); fitRoll(); } syncControls(); update(); updateShiftAudio(); }
     }, 30);
   } else if (kind==='error'){
     $('#workErr').textContent='인식하지 못했습니다.\n'+data; $('#workErr').hidden=false; $('#backBtn').hidden=false;
@@ -1907,8 +2841,7 @@ function startEditor(result, edits){
   if (edits && edits.notes){
     S.notes=edits.notes; Object.assign(S, DEFAULTS, edits.settings||{}); nid=edits.nid || (Math.max(0,...S.notes.map(n=>n.id))+1);
   } else freshFromResult();
-  const ps=S.notes.map(n=>n.p);
-  ROLL.minP = clamp(Math.min(48, ...ps)-3, 21, 60); ROLL.maxP = clamp(Math.max(84, ...ps)+3, 72, 108);
+  fitRoll();
   $('#fileName').textContent=S.name; $('#fileLen').textContent=fmtT(S.duration);
   $('#fileInfo').textContent = `음 ${result.notes.length}개 인식` + (result.separated ? ' · 노래·드럼·베이스 걸러 냄' : '') + (result.seconds ? ` · ${result.seconds}초 걸림` : '');
   $('#rerunBtn').textContent = result.separated ? '걸러 내지 않고 다시 인식' : '노래·드럼 걸러 내고 다시 인식';
@@ -1916,6 +2849,11 @@ function startEditor(result, edits){
   if (!result.notes.length) toast('피아노 음을 찾지 못했습니다. 피아노 소리가 있는 구간인지 확인하세요.');
   try { renderScore(); } catch(e){ console.error(e); }
   requestAnimationFrame(() => { $('#rollScroll').scrollLeft = Math.max(0, S.offset*S.zoom-60); dirty=true; });
+  updateShiftAudio();
+}
+function fitRoll(){
+  const ps=S.notes.map(n=>n.p);
+  ROLL.minP = clamp(Math.min(48, ...ps)-3, 21, 60); ROLL.maxP = clamp(Math.max(84, ...ps)+3, 72, 108);
 }
 function freshFromResult(){
   nid=1;
@@ -1928,21 +2866,29 @@ function freshFromResult(){
 }
 async function resetEdits(){
   if (!S.result) return;
-  pushHist(); freshFromResult(); S.sel=null; syncControls(); update();
+  pushHist(); freshFromResult(); S.sel=null; fitRoll(); syncControls(); update(); updateShiftAudio();
   toast('처음 인식 결과로 돌아갔습니다. Ctrl+Z로 되돌릴 수 있습니다.');
 }
 
 /* ---------- 루프 ---------- */
 let dirty=true, lastMeasure=-1;
+/* 재생 중 지금 소리 나는 음표(붙임줄로 이어지는 동안 포함)를 악보에서 색칠한다. tick<0이면 모두 끈다 */
+let lit = [];
+function lightNotes(tick){
+  const on = tick < 0 ? [] : hitboxes.filter(h => h.el && tick >= h.t0 && tick < h.t1);
+  if (on.length===lit.length && on.every((h,i) => h===lit[i])) return;
+  lit.forEach(h => h.el.classList.remove('sounding')); on.forEach(h => h.el.classList.add('sounding')); lit = on;
+}
 function frame(){
   if (!$('#editor').hidden && A){
-    if (playing){ advanceSynth(); advanceClicks(); dirty=true; }
+    if (playing){ advanceSynth(); advanceClicks(); syncShift(); dirty=true; }
     if (dirty){
       drawRoll(); drawKeys(); drawKbd();
       const tot=totalSec(), t=now(); $('#timeNow').textContent=`${fmtT(t)} / ${fmtT(tot)}`;
       if (document.activeElement!==$('#seek')) $('#seek').value=Math.round(t/tot*1000);
       const mi=Math.floor(beatPos(t)/BPMEAS[S.ts]);
       if (mi!==lastMeasure){ layout.forEach(L => L.el && L.el.classList.toggle('now', L.i===mi)); lastMeasure=mi; }
+      lightNotes(playing ? beatPos(t)*TPB : -1);
       dirty=false;
     }
   }
@@ -2040,7 +2986,7 @@ window.__dev = {printPages, musicXml, ytRange:(a,b) => { ytSet('end',b); ytSet('
     try { A.measures.forEach((m,i) => { if ((!m.R.change && !m.L.change) || (only && i+1!==only)) return;
       box.innerHTML = ''; const r = new VF.Renderer(box, VF.Renderer.Backends.SVG); r.resize(600, 300); const ctx = r.getContext();
       const sT = new VF.Stave(0,0,500), sB = new VF.Stave(0,120,500); sT.setContext(ctx).draw(); sB.setContext(ctx).draw();
-      const {vR, vL, fmt} = buildMeasure(m, A.key, S.ts); fmt.format([...vR, ...vL].map(v => v.voice), 400);
+      const {vR, vL, fmt} = buildMeasure(m, A.key, S.ts); onStave(vR, sT); onStave(vL, sB); fmt.format([...vR, ...vL].map(v => v.voice), 400);
       vR.forEach(v => v.voice.draw(ctx,sT)); vL.forEach(v => v.voice.draw(ctx,sB));
       // 보표마다 첫 성부만 비교한다 (같은 보표의 두 성부는 겹치지 않게 일부러 옆으로 비켜 그린다)
       const byTick = new Map(); [vR[0], vL[0]].forEach(v => v.at.forEach(a => { if (!byTick.has(a.tick)) byTick.set(a.tick, []); byTick.get(a.tick).push(a.sn.getAbsoluteX()); }));
@@ -2072,7 +3018,7 @@ window.__dev = {printPages, musicXml, ytRange:(a,b) => { ytSet('end',b); ytSet('
       .map(n => `${n.p}${handOf(n)} 박${(beatPos(n.t)-i*bm).toFixed(2)} 길이${((beatPos(n.t+n.d)-beatPos(n.t))).toFixed(2)}박${GRACE.ids.has(n.id)?' 꾸밈':''}`)); },
   notesIn:(t0,t1) => JSON.stringify(S.notes.filter(n => n.t>=t0 && n.t<t1).map(n => [n.p, +n.t.toFixed(2), +n.d.toFixed(2), handOf(n)])),
   state:() => ({notes:S.notes.length, measures:A && A.measures.length, bpm:S.bpm,
-  offset:S.offset, key:A && A.auto.name, svg:!!$('#score svg'), piano:BANK.keys.length, tone:TONE, graces:GRACE.ids.size,
+  offset:S.offset, key:A && A.auto.name, shift:S.shift, shiftReady, svg:!!$('#score svg'), piano:BANK.keys.length, tone:TONE, graces:GRACE.ids.size,
   hands:[...AUTOHAND.values()].reduce((o,h) => (o[h]=(o[h]||0)+1, o), {}), errors:window.__errors || []})};
 
 function init(api){

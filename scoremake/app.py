@@ -20,6 +20,7 @@ UI_DIR = os.path.join(BASE, "scoremake", "ui")
 DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "ScoreMake")
 PROJECT_DIR = os.path.join(DATA_DIR, "projects")
 PROXY_DIR = os.path.join(DATA_DIR, "proxy")
+SHIFT_DIR = os.path.join(DATA_DIR, "shift")
 PREFS_FILE = os.path.join(DATA_DIR, "prefs.json")
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".wmv"}
 MEDIA_TYPES = ("영상 또는 소리 파일 (*.mp4;*.mov;*.m4v;*.mkv;*.webm;*.avi;*.wmv;*.mp3;*.wav;*.m4a;*.flac;*.ogg)",
@@ -244,6 +245,24 @@ class Api:
             os.replace(out + ".part.mp4", out)
         return {"media": register_media(out)}
 
+    def pitch_shift(self, path, semis):
+        """조옮김: 원본 소리를 semis 반음만큼 올리거나 내린 소리 파일(빠르기는 그대로)을 만든다. 한 번 만든 것은 다시 쓴다."""
+        semis = int(semis)
+        if not semis:
+            return {"media": None}
+        out = os.path.join(SHIFT_DIR, f"{_project_key(path)}_{semis:+d}.m4a")
+        if not os.path.exists(out):
+            os.makedirs(SHIFT_DIR, exist_ok=True)
+            ratio = 2 ** (semis / 12)
+            cmd = [find_ffmpeg(), "-v", "error", "-y", "-i", path, "-vn",
+                   "-af", f"rubberband=pitch={ratio:.6f}:pitchq=quality",
+                   "-c:a", "aac", "-b:a", "192k", out + ".part.m4a"]
+            proc = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
+            if proc.returncode != 0:
+                return {"error": proc.stderr.decode(errors="ignore")[-400:]}
+            os.replace(out + ".part.m4a", out)
+        return {"media": register_media(out)}
+
     # ---------- 저장 ----------
     def _ask_save(self, filename, types):
         result = self._window.create_file_dialog(_dialog("SAVE"), save_filename=filename, file_types=types)
@@ -289,6 +308,22 @@ def write_pdf(path, pages, title):
     pdf.setTitle(title)
     with tempfile.TemporaryDirectory() as tmp:
         for i, svg in enumerate(pages):
+            if svg.startswith("data:image/png;base64,"):
+                import base64, io
+                from reportlab.lib.utils import ImageReader
+                img = ImageReader(io.BytesIO(base64.b64decode(svg.split(",",1)[1], validate=True)))
+                iw, ih = img.getSize()
+                top = h - 30
+                if i == 0:
+                    pdf.setFont(font, 16)
+                    pdf.drawCentredString(w/2, top - 16, title)
+                    top -= 30
+                ratio = min((w-40)/iw, (top-38)/ih)
+                pdf.drawImage(img, (w-iw*ratio)/2, top-ih*ratio, iw*ratio, ih*ratio)
+                pdf.setFont(font, 8)
+                pdf.drawCentredString(w/2, 22, f"{i+1} / {len(pages)}")
+                pdf.showPage()
+                continue
             file = os.path.join(tmp, f"p{i}.svg")
             with open(file, "w", encoding="utf-8") as f:
                 f.write(svg)
